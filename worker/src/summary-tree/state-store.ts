@@ -203,7 +203,10 @@ export async function watchSummaryTreeArtifact(sql: Client, args: { scope: Summa
         ${JSON.stringify({ projectId: args.scope.projectId, documentId: args.documentId, artifactWatch: true, artifactRoots: [args.artifactRoot] })}::text::jsonb,
         'summary_tree_artifact_watch', now() + interval '1 day')
       on conflict (kind, target) do update set payload = storage_cleanup_queue.payload || jsonb_build_object('artifactRoots',
-        (select jsonb_agg(distinct root) from jsonb_array_elements(coalesce(storage_cleanup_queue.payload->'artifactRoots', '[]'::jsonb) || (excluded.payload->'artifactRoots')) root))`;
+        (select jsonb_agg(distinct root) from jsonb_array_elements(
+          (case when jsonb_typeof(storage_cleanup_queue.payload->'artifactRoots') = 'array'
+            then storage_cleanup_queue.payload->'artifactRoots' else '[]'::jsonb end)
+          || (excluded.payload->'artifactRoots')) root))`;
   };
   if (args.execution) await withSummaryTreeDocumentLock(sql, args.scope, args.documentId, args.owner, watch, args.execution);
   else await watch(sql);

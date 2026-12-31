@@ -203,6 +203,17 @@ BEGIN
        AND fourth_seg <> '';
   END IF;
 
+  -- Foreign organization-ID root check (mirrors `classifyCleanupKeyOwnership` so org-ID-rooted
+  -- keys belonging to another organization always fail closed even after run/document deletion).
+  IF root_seg <> p_org_id
+     AND EXISTS (
+       SELECT 1
+       FROM public.organizations o
+       WHERE o.id = root_seg
+     ) THEN
+    RETURN false;
+  END IF;
+
   -- 1. Root segment must affirmatively belong to p_org_id.
   IF NOT (
     (root_seg = p_org_id AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = p_org_id))
@@ -615,6 +626,7 @@ BEGIN
 
   IF OLD.artifacts_purged_at IS NOT NULL
      OR (OLD.artifacts_purged_at IS NULL AND NEW.artifacts_purged_at IS NOT NULL)
+     OR (OLD.status IN ('completed', 'failed') AND NEW.lease_expires_at IS NOT NULL)
      OR NEW.id IS DISTINCT FROM OLD.id
      OR NEW.created_at IS DISTINCT FROM OLD.created_at
      OR NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix
@@ -631,6 +643,15 @@ BEGIN
     WHERE c.oid = 'public.project_runs'::regclass;
 
     IF NOT coalesce(is_table_owner, false) THEN
+      -- On any previously-committed terminal run (`OLD.xmin <> current xid`), clear any stale
+      -- `lease_expires_at` on worker updates so a committed run can never masquerade as an
+      -- in-transaction Release N-1 `completeRun` transition.
+      IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+         AND OLD.status IN ('completed', 'failed')
+         AND OLD.xmin::text <> pg_current_xact_id()::text
+         AND NEW.lease_expires_at IS NOT NULL THEN
+        NEW.lease_expires_at := NULL;
+      END IF;
       IF NEW.id IS DISTINCT FROM OLD.id
          OR NEW.org_id IS DISTINCT FROM OLD.org_id
          OR NEW.project_id IS DISTINCT FROM OLD.project_id
@@ -1809,6 +1830,57 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
+-- Validate `<runRoot>/summary-tree/<documentId>` format matching `safeSummaryTreeArtifactRoot`
+-- in `worker/src/db/superseded-purge.ts` (4 or 5 safe segments, `-2 = 'summary-tree'`, `-1 = documentId`).
+CREATE OR REPLACE FUNCTION public.docslurp_is_safe_summary_tree_root(p_root text, p_document_id text)
+RETURNS boolean
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  segs text[];
+  seg_count integer;
+  seg text;
+BEGIN
+  IF p_root IS NULL OR p_document_id IS NULL OR p_document_id = '' THEN
+    RETURN false;
+  END IF;
+  segs := string_to_array(p_root, '/');
+  seg_count := coalesce(array_length(segs, 1), 0);
+  IF seg_count NOT IN (4, 5) THEN
+    RETURN false;
+  END IF;
+  FOREACH seg IN ARRAY segs LOOP
+    IF seg IS NULL OR seg = '' OR seg = '.' OR seg = '..' OR seg !~ '^[A-Za-z0-9_.@-]+$' THEN
+      RETURN false;
+    END IF;
+  END LOOP;
+  RETURN segs[seg_count - 1] = 'summary-tree' AND segs[seg_count] = p_document_id;
+END;
+$$;
+--> statement-breakpoint
+-- Affirmative live root-to-organization attribution helper (SECURITY INVOKER) shared by
+-- `storage_cleanup_queue` triggers, migration backfills, and drain-time defense-in-depth.
+CREATE OR REPLACE FUNCTION public.docslurp_root_belongs_to_org(p_root text, p_org_id text)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  IF p_root IS NULL OR p_org_id IS NULL OR length(btrim(p_root)) = 0 OR length(btrim(p_org_id)) = 0 THEN
+    RETURN false;
+  END IF;
+  RETURN (
+    (p_root = p_org_id AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = p_org_id))
+    OR public.docslurp_user_belongs_to_org(p_root, p_org_id)
+    OR EXISTS (SELECT 1 FROM public.project_runs r WHERE r.org_id = p_org_id AND r.user_id = p_root)
+    OR EXISTS (SELECT 1 FROM public.documents d WHERE d.org_id = p_org_id AND d.user_id = p_root)
+  );
+END;
+$$;
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_storage_prefix_queue_auth()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1821,6 +1893,10 @@ DECLARE
   target_seg2 text;
   root_verified boolean;
   seg2_is_verified boolean;
+  non_prefix_verified boolean;
+  old_roots_is_array boolean;
+  new_gen bigint;
+  old_gen bigint;
 BEGIN
   SELECT current_user = r.rolname
     INTO is_table_owner
@@ -1833,6 +1909,18 @@ BEGIN
 
   IF (TG_OP = 'INSERT' AND NEW.kind <> 'storage_prefix')
      OR (TG_OP = 'UPDATE' AND OLD.kind <> 'storage_prefix' AND NEW.kind <> 'storage_prefix') THEN
+    -- Release N-1 compatibility: unparenthesized `watchSummaryTreeArtifact` conflict merges produce
+    -- JSON `null` for `artifactRoots`; preserve `OLD.payload->'artifactRoots'` when `OLD` held a
+    -- valid array so mixed-version rollouts never wipe roots or abort builds.
+    IF TG_OP = 'UPDATE'
+       AND OLD.kind = 'summary_tree_document'
+       AND NEW.kind = 'summary_tree_document'
+       AND OLD.payload->'artifactWatch' = 'true'::jsonb
+       AND NEW.payload->'artifactRoots' = 'null'::jsonb
+       AND jsonb_typeof(OLD.payload->'artifactRoots') = 'array' THEN
+      NEW.payload := jsonb_set(NEW.payload, '{artifactRoots}', OLD.payload->'artifactRoots');
+    END IF;
+
     IF is_worker_role AND pg_trigger_depth() <= 1 THEN
       IF TG_OP = 'INSERT' THEN
         IF NEW.kind IN ('vector_table', 'vector_prefix', 'upload_original', 'upload_skipped') THEN
@@ -1858,77 +1946,21 @@ BEGIN
           RAISE EXCEPTION 'worker role storage_cleanup_queue insert not_before exceeds maximum grace window'
             USING ERRCODE = '55000';
         END IF;
-
-        -- Enforce organization ownership on worker-enqueued `doppler_folder` prefixes (blocks cross-org S3 deletion).
-        IF NEW.kind = 'doppler_folder' THEN
-          target_root := split_part(coalesce(NEW.target, ''), '/', 1);
-          IF NEW.org_id IS NULL
-             OR length(btrim(NEW.org_id)) = 0
-             OR target_root = ''
-             OR NOT coalesce(public.docslurp_is_run_deletable_key(coalesce(NEW.target, '') || 'x'), false)
-             OR NOT coalesce(public.docslurp_storage_key_owned_by_org(coalesce(NEW.target, '') || 'x', NEW.org_id, NULL, NULL, NULL), false)
-             OR NOT (
-               (target_root = NEW.org_id AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = NEW.org_id))
-               OR public.docslurp_user_belongs_to_org(target_root, NEW.org_id)
-               OR EXISTS (SELECT 1 FROM public.project_runs r WHERE r.org_id = NEW.org_id AND r.user_id = target_root)
-               OR EXISTS (SELECT 1 FROM public.documents d WHERE d.org_id = NEW.org_id AND d.user_id = target_root)
-             )
-             OR (
-               NEW.payload ? 'documentId'
-               AND EXISTS (
-                 SELECT 1
-                 FROM public.documents d
-                 LEFT JOIN public.projects p ON p.id = d.project_id
-                 WHERE d.id = NEW.payload->>'documentId'
-                   AND coalesce(d.org_id, p.org_id) IS DISTINCT FROM NEW.org_id
-               )
-             ) THEN
-            RAISE EXCEPTION 'worker role doppler_folder cleanup row requires verified owning organization scope'
-              USING ERRCODE = '55000';
-          END IF;
-        END IF;
       ELSE
-        -- Freeze kind, org_id, target, artifact_uris on all non-storage_prefix worker updates.
-        -- Freeze payload on every kind except summary_tree_document; on summary_tree_document,
-        -- preserve JSONB types for projectId/documentId/artifactWatch, enforce monotonic append-only
-        -- artifactRoots & spaces, freeze all non-artifactRoots keys on watches, and forbid lowering
-        -- or stripping generation on non-watch rows.
+        -- Freeze kind, org_id, target, artifact_uris, prefix_authorized, and seg2_verified on all
+        -- non-storage_prefix worker updates.
         IF NEW.kind IS DISTINCT FROM OLD.kind
            OR NEW.org_id IS DISTINCT FROM OLD.org_id
            OR NEW.target IS DISTINCT FROM OLD.target
            OR NEW.artifact_uris IS DISTINCT FROM OLD.artifact_uris
+           OR NEW.prefix_authorized IS DISTINCT FROM OLD.prefix_authorized
+           OR NEW.seg2_verified IS DISTINCT FROM OLD.seg2_verified
            OR (
              NEW.reason IS DISTINCT FROM OLD.reason
              AND NOT (
                OLD.kind = 'summary_tree_document'
                AND OLD.payload->'artifactWatch' IS DISTINCT FROM 'true'::jsonb
                AND NEW.payload->'artifactWatch' IS DISTINCT FROM 'true'::jsonb
-             )
-           )
-           OR (
-             NEW.payload IS DISTINCT FROM OLD.payload
-             AND (
-               OLD.kind <> 'summary_tree_document'
-               OR NEW.payload->'projectId' IS DISTINCT FROM OLD.payload->'projectId'
-               OR NEW.payload->'documentId' IS DISTINCT FROM OLD.payload->'documentId'
-               OR NEW.payload->'artifactWatch' IS DISTINCT FROM OLD.payload->'artifactWatch'
-               OR jsonb_typeof(coalesce(NEW.payload->'artifactRoots', '[]'::jsonb)) <> 'array'
-               OR jsonb_typeof(coalesce(NEW.payload->'spaces', '[]'::jsonb)) <> 'array'
-               OR NOT (coalesce(NEW.payload->'artifactRoots', '[]'::jsonb) @> coalesce(OLD.payload->'artifactRoots', '[]'::jsonb))
-               OR NOT (coalesce(NEW.payload->'spaces', '[]'::jsonb) @> coalesce(OLD.payload->'spaces', '[]'::jsonb))
-               OR (
-                 OLD.payload->'artifactWatch' = 'true'::jsonb
-                 AND (NEW.payload - 'artifactRoots') IS DISTINCT FROM (OLD.payload - 'artifactRoots')
-               )
-               OR (
-                 OLD.payload->'artifactWatch' IS DISTINCT FROM 'true'::jsonb
-                 AND OLD.payload ? 'generation'
-                 AND (
-                   NOT (NEW.payload ? 'generation')
-                   OR jsonb_typeof(NEW.payload->'generation') <> 'number'
-                   OR (NEW.payload->>'generation')::bigint < (OLD.payload->>'generation')::bigint
-                 )
-               )
              )
            )
            OR (
@@ -1949,43 +1981,178 @@ BEGIN
           RAISE EXCEPTION 'worker role cannot mutate storage_cleanup_queue authorization fields or set unbounded not_before'
             USING ERRCODE = '55000';
         END IF;
-      END IF;
 
-      -- Enforce organization ownership on worker-supplied `summary_tree_document` documentId & artifactRoots
-      -- on both INSERT and UPDATE (prevents cross-org S3 prefix deletion when the document row is absent).
-      IF NEW.kind = 'summary_tree_document' THEN
-        IF NEW.org_id IS NULL
-           OR length(btrim(NEW.org_id)) = 0
-           OR jsonb_typeof(coalesce(NEW.payload->'artifactRoots', '[]'::jsonb)) <> 'array'
-           OR jsonb_typeof(coalesce(NEW.payload->'spaces', '[]'::jsonb)) <> 'array'
-           OR (
-             NEW.payload ? 'documentId'
-             AND EXISTS (
-               SELECT 1
-               FROM public.documents d
-               LEFT JOIN public.projects p ON p.id = d.project_id
-               WHERE d.id = NEW.payload->>'documentId'
-                 AND coalesce(d.org_id, p.org_id) IS DISTINCT FROM NEW.org_id
-             )
-           )
-           OR EXISTS (
-             SELECT 1
-             FROM jsonb_array_elements(coalesce(NEW.payload->'artifactRoots', '[]'::jsonb)) AS ar(val)
-             WHERE jsonb_typeof(ar.val) <> 'string'
-                OR NOT coalesce(public.docslurp_is_run_deletable_key((ar.val #>> '{}') || '/x'), false)
-                OR NOT coalesce(public.docslurp_storage_key_owned_by_org((ar.val #>> '{}') || '/x', NEW.org_id, NULL, NULL, NULL), false)
-                OR NOT (
-                  (split_part(ar.val #>> '{}', '/', 1) = NEW.org_id AND EXISTS (SELECT 1 FROM public.organizations o WHERE o.id = NEW.org_id))
-                  OR public.docslurp_user_belongs_to_org(split_part(ar.val #>> '{}', '/', 1), NEW.org_id)
-                  OR EXISTS (SELECT 1 FROM public.project_runs r WHERE r.org_id = NEW.org_id AND r.user_id = split_part(ar.val #>> '{}', '/', 1))
-                  OR EXISTS (SELECT 1 FROM public.documents d WHERE d.org_id = NEW.org_id AND d.user_id = split_part(ar.val #>> '{}', '/', 1))
-                )
-           ) THEN
-          RAISE EXCEPTION 'worker role summary_tree_document cleanup row requires verified owning organization scope'
-            USING ERRCODE = '55000';
+        IF NEW.payload IS DISTINCT FROM OLD.payload THEN
+          IF OLD.kind <> 'summary_tree_document'
+             OR NEW.payload->'projectId' IS DISTINCT FROM OLD.payload->'projectId'
+             OR NEW.payload->'documentId' IS DISTINCT FROM OLD.payload->'documentId'
+             OR NEW.payload->'artifactWatch' IS DISTINCT FROM OLD.payload->'artifactWatch'
+             OR jsonb_typeof(NEW.payload->'projectId') <> 'string'
+             OR jsonb_typeof(NEW.payload->'documentId') <> 'string'
+             OR jsonb_typeof(coalesce(NEW.payload->'artifactRoots', '[]'::jsonb)) <> 'array'
+             OR jsonb_typeof(coalesce(NEW.payload->'spaces', '[]'::jsonb)) <> 'array' THEN
+            RAISE EXCEPTION 'worker role cannot mutate storage_cleanup_queue authorization fields or set unbounded not_before'
+              USING ERRCODE = '55000';
+          END IF;
+
+          old_roots_is_array := jsonb_typeof(coalesce(OLD.payload->'artifactRoots', '[]'::jsonb)) = 'array';
+          IF (old_roots_is_array
+              AND NOT (coalesce(NEW.payload->'artifactRoots', '[]'::jsonb) @> coalesce(OLD.payload->'artifactRoots', '[]'::jsonb)))
+             OR NOT (coalesce(NEW.payload->'spaces', '[]'::jsonb) @> coalesce(OLD.payload->'spaces', '[]'::jsonb))
+             OR (
+               OLD.payload->'artifactWatch' = 'true'::jsonb
+               AND (NEW.payload - 'artifactRoots') IS DISTINCT FROM (OLD.payload - 'artifactRoots')
+             ) THEN
+            RAISE EXCEPTION 'worker role cannot shrink summary_tree_document cleanup payload or alter watch metadata'
+              USING ERRCODE = '55000';
+          END IF;
+
+          -- Non-watch `generation` immutability/bounds:
+          -- * Never add `generation` to a generation-less (unconditional) row,
+          -- * Never strip, lower, or pass non-integer/overflow values for `generation`,
+          -- * Never raise `generation` above `document_summary_trees.build_generation` or against
+          --   a live `ready` non-withdrawn summary tree.
+          IF OLD.payload->'artifactWatch' IS DISTINCT FROM 'true'::jsonb THEN
+            IF NOT (OLD.payload ? 'generation') THEN
+              IF NEW.payload ? 'generation' THEN
+                RAISE EXCEPTION 'worker role cannot inject generation onto unconditional summary_tree_document cleanup row'
+                  USING ERRCODE = '55000';
+              END IF;
+            ELSE
+              IF NOT (NEW.payload ? 'generation')
+                 OR jsonb_typeof(NEW.payload->'generation') <> 'number'
+                 OR (NEW.payload->>'generation') !~ '^[0-9]{1,18}$' THEN
+                RAISE EXCEPTION 'worker role cannot strip or corrupt summary_tree_document generation'
+                  USING ERRCODE = '55000';
+              END IF;
+              new_gen := (NEW.payload->>'generation')::bigint;
+              old_gen := (OLD.payload->>'generation')::bigint;
+              IF new_gen < old_gen THEN
+                RAISE EXCEPTION 'worker role cannot lower summary_tree_document generation'
+                  USING ERRCODE = '55000';
+              END IF;
+              IF new_gen > old_gen THEN
+                IF new_gen > coalesce((
+                     SELECT t.build_generation
+                     FROM public.document_summary_trees t
+                     WHERE t.document_id = OLD.payload->>'documentId'
+                       AND t.org_id = OLD.org_id
+                       AND t.project_id = OLD.payload->>'projectId'
+                   ), 0)
+                   OR EXISTS (
+                     SELECT 1
+                     FROM public.document_summary_trees t
+                     JOIN public.documents d ON d.id = t.document_id
+                     WHERE t.document_id = OLD.payload->>'documentId'
+                       AND t.org_id = OLD.org_id
+                       AND t.project_id = OLD.payload->>'projectId'
+                       AND t.status = 'ready'
+                       AND d.superseded_at IS NULL
+                       AND d.purged_at IS NULL
+                       AND d.archived_at IS NULL
+                       AND (d.metadata->'pii'->'blocked') IS DISTINCT FROM 'true'::jsonb
+                       AND (d.metadata->'pii'->'redacted') IS DISTINCT FROM 'true'::jsonb
+                   ) THEN
+                  RAISE EXCEPTION 'worker role cannot raise summary_tree_document generation to bypass live rebuilt tree protection'
+                    USING ERRCODE = '55000';
+                END IF;
+              END IF;
+            END IF;
+          END IF;
         END IF;
       END IF;
     END IF;
+
+    -- Compute/verify affirmative durable `prefix_authorized` for `doppler_folder` and `summary_tree_document`:
+    -- * On INSERT: verify live ownership & format for ALL roles; worker fails closed (55000), while owner/app
+    --   unverified rows stamp `prefix_authorized = false` so drain-time checks fail closed too.
+    -- * On UPDATE: bookkeeping-only updates (`NEW.payload IS NOT DISTINCT FROM OLD.payload` and same org/target)
+    --   preserve `OLD.prefix_authorized` WITHOUT requiring live org rows (survives organization deletion!).
+    --   Payload-changing updates validate format + live org ownership strictly on newly added `artifactRoots`.
+    IF NEW.kind = 'doppler_folder' THEN
+      IF TG_OP = 'INSERT'
+         OR NEW.org_id IS DISTINCT FROM OLD.org_id
+         OR NEW.target IS DISTINCT FROM OLD.target
+         OR NEW.payload IS DISTINCT FROM OLD.payload THEN
+        target_root := split_part(coalesce(NEW.target, ''), '/', 1);
+        non_prefix_verified := NEW.org_id IS NOT NULL
+          AND length(btrim(NEW.org_id)) > 0
+          AND target_root <> ''
+          AND coalesce(public.docslurp_is_run_deletable_key(coalesce(NEW.target, '') || 'x'), false)
+          AND coalesce(public.docslurp_storage_key_owned_by_org(coalesce(NEW.target, '') || 'x', NEW.org_id, NULL, NULL, NULL), false)
+          AND public.docslurp_root_belongs_to_org(target_root, NEW.org_id)
+          AND NOT (
+            NEW.payload ? 'documentId'
+            AND EXISTS (
+              SELECT 1
+              FROM public.documents d
+              LEFT JOIN public.projects p ON p.id = d.project_id
+              WHERE d.id = NEW.payload->>'documentId'
+                AND coalesce(d.org_id, p.org_id) IS DISTINCT FROM NEW.org_id
+            )
+          );
+        IF is_worker_role AND pg_trigger_depth() <= 1 AND NOT non_prefix_verified THEN
+          RAISE EXCEPTION 'worker role doppler_folder cleanup row requires verified owning organization scope'
+            USING ERRCODE = '55000';
+        END IF;
+        NEW.prefix_authorized := non_prefix_verified;
+      ELSIF NOT coalesce(is_table_owner, false) THEN
+        NEW.prefix_authorized := OLD.prefix_authorized;
+      END IF;
+    ELSIF NEW.kind = 'summary_tree_document' THEN
+      IF TG_OP = 'INSERT'
+         OR NEW.org_id IS DISTINCT FROM OLD.org_id
+         OR NEW.target IS DISTINCT FROM OLD.target
+         OR NEW.payload IS DISTINCT FROM OLD.payload THEN
+        non_prefix_verified := NEW.org_id IS NOT NULL
+          AND length(btrim(NEW.org_id)) > 0
+          AND jsonb_typeof(NEW.payload->'projectId') = 'string'
+          AND jsonb_typeof(NEW.payload->'documentId') = 'string'
+          AND jsonb_typeof(coalesce(NEW.payload->'artifactRoots', '[]'::jsonb)) = 'array'
+          AND jsonb_typeof(coalesce(NEW.payload->'spaces', '[]'::jsonb)) = 'array'
+          AND NOT EXISTS (
+            SELECT 1
+            FROM public.documents d
+            LEFT JOIN public.projects p ON p.id = d.project_id
+            WHERE d.id = NEW.payload->>'documentId'
+              AND coalesce(d.org_id, p.org_id) IS DISTINCT FROM NEW.org_id
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(coalesce(NEW.payload->'artifactRoots', '[]'::jsonb)) AS ar(val)
+            WHERE (
+                TG_OP = 'INSERT'
+                OR NEW.org_id IS DISTINCT FROM OLD.org_id
+                OR jsonb_typeof(coalesce(OLD.payload->'artifactRoots', '[]'::jsonb)) <> 'array'
+                OR NOT (coalesce(OLD.payload->'artifactRoots', '[]'::jsonb) @> jsonb_build_array(ar.val))
+              )
+              AND (
+                jsonb_typeof(ar.val) <> 'string'
+                OR NOT public.docslurp_is_safe_summary_tree_root(ar.val #>> '{}', NEW.payload->>'documentId')
+                OR NOT coalesce(public.docslurp_is_run_deletable_key((ar.val #>> '{}') || '/x'), false)
+                OR NOT coalesce(public.docslurp_storage_key_owned_by_org((ar.val #>> '{}') || '/x', NEW.org_id, NULL, NULL, NULL), false)
+                OR NOT public.docslurp_root_belongs_to_org(split_part(ar.val #>> '{}', '/', 1), NEW.org_id)
+              )
+          );
+        IF is_worker_role AND pg_trigger_depth() <= 1 AND NOT non_prefix_verified THEN
+          RAISE EXCEPTION 'worker role summary_tree_document cleanup row requires verified owning organization scope and safe artifactRoots'
+            USING ERRCODE = '55000';
+        END IF;
+        IF TG_OP = 'INSERT' OR NEW.org_id IS DISTINCT FROM OLD.org_id THEN
+          NEW.prefix_authorized := non_prefix_verified;
+        ELSE
+          -- Same-org payload merge: preserve authorization iff previously authorized (or repairing pre-migration null roots) and all new roots verified.
+          NEW.prefix_authorized := non_prefix_verified AND (
+            OLD.prefix_authorized
+            OR jsonb_typeof(OLD.payload->'artifactRoots') <> 'array'
+          );
+        END IF;
+      ELSIF NOT coalesce(is_table_owner, false) THEN
+        -- Unchanged payload/org/target bookkeeping update (e.g. post-org-deletion watch reschedule): preserve durable authorization.
+        NEW.prefix_authorized := OLD.prefix_authorized;
+      END IF;
+    END IF;
+
     RETURN NEW;
   END IF;
 
@@ -2864,33 +3031,71 @@ BEGIN
 
     IF NOT coalesce(is_table_owner, false)
        AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
-      -- 1. Out of `completed`: permitted ONLY to `pii_blocked` with explicit blocked PII metadata.
-      IF (
-        SELECT count(*)
-        FROM old_rows o
-        JOIN new_rows n ON n.id = o.id
-        WHERE o.status = 'completed'
-          AND n.status IS DISTINCT FROM 'completed'
-          AND NOT (
-            n.status IS NOT DISTINCT FROM 'pii_blocked'
-            AND (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
-          )
-      ) > 0 THEN
-        RAISE EXCEPTION 'worker role cannot transition completed documents except to pii_blocked with blocked PII metadata'
-          USING ERRCODE = '55000';
+      -- 1. Out of `completed`: permitted ONLY to `pii_blocked` with explicit blocked PII metadata
+      --    on a run with `piiPolicy.enabled = true`, and either on a deferred-mode document (irreversible
+      --    deferred PII withdrawal) or while an active `pii-detect` stage is running on an active run.
+      IF EXISTS (
+        SELECT o.id FROM old_rows o WHERE o.status = 'completed'
+        INTERSECT
+        SELECT n.id FROM new_rows n WHERE n.status IS DISTINCT FROM 'completed'
+      ) THEN
+        IF (
+          SELECT count(*)
+          FROM old_rows o
+          JOIN new_rows n ON n.id = o.id
+          LEFT JOIN LATERAL (
+            SELECT r.id, r.status, r.pipeline
+            FROM public.project_runs r
+            WHERE r.id = o.run_id
+            LIMIT 1
+          ) own_run ON true
+          LEFT JOIN LATERAL (
+            SELECT 1 AS ok
+            FROM public.document_run_stage_states s
+            WHERE s.document_id = o.id
+              AND s.run_id = o.run_id
+              AND s.stage_name = 'pii-detect'
+              AND s.status = 'processing'
+            LIMIT 1
+          ) active_scan ON true
+          WHERE o.status = 'completed'
+            AND n.status IS DISTINCT FROM 'completed'
+            AND NOT (
+              n.status IS NOT DISTINCT FROM 'pii_blocked'
+              AND (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
+              AND own_run.id IS NOT NULL
+              AND (own_run.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+              AND (
+                o.indexing_mode IS DISTINCT FROM 'full'
+                OR (own_run.status IN ('queued', 'processing') AND active_scan.ok IS NOT NULL)
+              )
+            )
+        ) > 0 THEN
+          RAISE EXCEPTION 'worker role cannot transition completed documents except to pii_blocked under an enabled PII policy'
+            USING ERRCODE = '55000';
+        END IF;
       END IF;
 
-      -- 2. Never transition directly from terminal/blocked states into `completed`.
+      -- 2. Never transition directly from terminal/blocked states into `completed`, and never mark
+      --    a document `completed` while its metadata still declares `pii.blocked = true`.
       IF EXISTS (
         SELECT o.id FROM old_rows o WHERE o.status IN ('failed', 'cancelled', 'pii_blocked')
         INTERSECT
         SELECT n.id FROM new_rows n WHERE n.status = 'completed'
-      ) THEN
+      ) OR (
+        SELECT count(*)
+        FROM old_rows o
+        JOIN new_rows n ON n.id = o.id
+        WHERE o.status IS DISTINCT FROM 'completed'
+          AND n.status = 'completed'
+          AND (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
+      ) > 0 THEN
         RAISE EXCEPTION 'worker role cannot transition failed, cancelled, or pii_blocked documents directly to completed'
           USING ERRCODE = '55000';
       END IF;
 
-      -- 3. Out of `pii_blocked`: permitted ONLY to `processing` with an active run and processing `pii-detect` stage.
+      -- 3. Out of `pii_blocked`: permitted ONLY to `processing` for full-mode documents on an active
+      --    run with `piiPolicy.enabled = true` and an active processing `pii-detect` stage.
       IF EXISTS (
         SELECT o.id FROM old_rows o WHERE o.status = 'pii_blocked'
         INTERSECT
@@ -2905,6 +3110,7 @@ BEGIN
             FROM public.project_runs r
             WHERE r.id = o.run_id
               AND r.status IN ('queued', 'processing')
+              AND (r.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
             LIMIT 1
           ) active_run ON true
           LEFT JOIN LATERAL (
@@ -2920,17 +3126,20 @@ BEGIN
             AND n.status IS DISTINCT FROM 'pii_blocked'
             AND NOT (
               n.status IS NOT DISTINCT FROM 'processing'
+              AND o.indexing_mode = 'full'
               AND active_run.id IS NOT NULL
               AND active_scan.ok IS NOT NULL
             )
         ) > 0 THEN
-          RAISE EXCEPTION 'worker role can lift pii_blocked only to processing during an active pii-detect stage on an active run'
+          RAISE EXCEPTION 'worker role can lift pii_blocked only to processing during an active pii-detect stage on an active full-mode run'
             USING ERRCODE = '55000';
         END IF;
       END IF;
 
       -- 4. Transitions out of `failed`/`cancelled` or into `completed` require an active owning run
-      -- (deduplicated per distinct run_id via `LATERAL ... LIMIT 1` -> 1 PK probe per run, zero seq scans).
+      --    (or an unforgeable in-transaction Release N-1 `completeRun` transition where this exact
+      --    xid flipped `processing -> completed` with `lease_expires_at IS NOT NULL`), deduplicated
+      --    per distinct run_id via `LATERAL ... LIMIT 1` -> 1 PK probe per run, zero seq scans.
       IF (
         WITH status_runs AS MATERIALIZED (
           SELECT DISTINCT o.run_id
@@ -2945,13 +3154,75 @@ BEGIN
           SELECT r.id
           FROM public.project_runs r
           WHERE r.id = sr.run_id
-            AND r.status IN ('queued', 'processing')
+            AND (
+              r.status IN ('queued', 'processing')
+              OR (
+                r.status = 'completed'
+                AND r.lease_expires_at IS NOT NULL
+                AND r.artifacts_purged_at IS NULL
+                AND r.xmin::text = pg_current_xact_id()::text
+              )
+            )
           LIMIT 1
         ) active_run ON true
         WHERE sr.run_id IS NULL OR active_run.id IS NULL
       ) > 0 THEN
         RAISE EXCEPTION 'worker role status transitions out of failed/cancelled or into completed require an active run'
           USING ERRCODE = '55000';
+      END IF;
+
+      -- 5. Completing a document requires that no `pii-detect` stage row is incomplete, and when the
+      --    owning run enables `piiPolicy` on a full-mode document, requires a completed `pii-detect` row.
+      IF EXISTS (
+        SELECT o.id FROM old_rows o WHERE o.status IS DISTINCT FROM 'completed'
+        INTERSECT
+        SELECT n.id FROM new_rows n WHERE n.status = 'completed'
+      ) THEN
+        IF (
+          WITH completing_docs AS MATERIALIZED (
+            SELECT o.id, o.run_id, o.indexing_mode
+            FROM old_rows o
+            JOIN new_rows n ON n.id = o.id
+            WHERE o.status IS DISTINCT FROM 'completed'
+              AND n.status = 'completed'
+          ),
+          completing_runs AS MATERIALIZED (
+            SELECT DISTINCT cd.run_id
+            FROM completing_docs cd
+            WHERE cd.run_id IS NOT NULL
+          ),
+          run_pii AS MATERIALIZED (
+            SELECT cr.run_id,
+              ((r.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb) AS pii_enabled
+            FROM completing_runs cr
+            JOIN LATERAL (
+              SELECT pr.pipeline
+              FROM public.project_runs pr
+              WHERE pr.id = cr.run_id
+              LIMIT 1
+            ) r ON true
+          )
+          SELECT count(*)
+          FROM completing_docs cd
+          LEFT JOIN run_pii rp ON rp.run_id = cd.run_id
+          LEFT JOIN LATERAL (
+            SELECT s.status
+            FROM public.document_run_stage_states s
+            WHERE s.run_id = cd.run_id
+              AND s.document_id = cd.id
+              AND s.stage_name = 'pii-detect'
+            LIMIT 1
+          ) pii_stage ON true
+          WHERE (pii_stage.status IS NOT NULL AND pii_stage.status IS DISTINCT FROM 'completed')
+             OR (
+               coalesce(rp.pii_enabled, false)
+               AND cd.indexing_mode = 'full'
+               AND pii_stage.status IS DISTINCT FROM 'completed'
+             )
+        ) > 0 THEN
+          RAISE EXCEPTION 'worker role cannot mark a document completed while pii-detect is incomplete or missing under an enabled PII policy'
+            USING ERRCODE = '55000';
+        END IF;
       END IF;
     END IF;
   END IF;
@@ -4227,6 +4498,101 @@ WHERE q.kind = 'storage_prefix'
   )
   AND public.docslurp_storage_key_owned_by_org(q.target || 'x', q.org_id, NULL, NULL, NULL);
 --> statement-breakpoint
+-- Repair pre-existing `summary_tree_document` rows whose `payload->'artifactRoots'` was corrupted to JSON `null`
+-- by Release N-1's unparenthesized conflict merge: reconstruct authoritative roots from surviving DB rows,
+-- and quarantine unrecoverable malformed rows (`attempts >= 10`) without silently discarding unknown roots.
+UPDATE public.storage_cleanup_queue q
+SET payload = jsonb_set(
+      q.payload,
+      '{artifactRoots}',
+      reconstructed.roots
+    )
+FROM (
+  SELECT q2.id,
+    jsonb_agg(DISTINCT root ORDER BY root) AS roots
+  FROM public.storage_cleanup_queue q2
+  JOIN public.documents d
+    ON d.id = q2.payload->>'documentId'
+   AND coalesce(d.org_id, (SELECT p.org_id FROM public.projects p WHERE p.id = d.project_id)) = q2.org_id
+  JOIN public.project_runs r
+    ON r.id = d.run_id
+    OR r.id IN (
+      SELECT s.run_id
+      FROM public.document_run_stage_states s
+      WHERE s.document_id = d.id AND s.stage_name = 'summary-tree'
+    )
+  CROSS JOIN LATERAL (
+    SELECT coalesce(r.storage_prefix, d.user_id || '/' || r.id) || '/summary-tree/' || d.id AS root
+  ) computed
+  WHERE q2.kind = 'summary_tree_document'
+    AND q2.payload ? 'artifactRoots'
+    AND jsonb_typeof(q2.payload->'artifactRoots') <> 'array'
+    AND jsonb_typeof(q2.payload->'documentId') = 'string'
+    AND public.docslurp_is_safe_summary_tree_root(computed.root, d.id)
+  GROUP BY q2.id
+) reconstructed
+WHERE q.id = reconstructed.id
+  AND jsonb_typeof(reconstructed.roots) = 'array'
+  AND jsonb_array_length(reconstructed.roots) > 0;
+--> statement-breakpoint
+UPDATE public.storage_cleanup_queue q
+SET attempts = greatest(q.attempts, 10),
+    last_error = coalesce(q.last_error, 'Quarantined malformed summary_tree_document artifactRoots pending reconciliation'),
+    not_before = greatest(q.not_before, now() + interval '1 day')
+WHERE q.kind = 'summary_tree_document'
+  AND q.payload ? 'artifactRoots'
+  AND jsonb_typeof(q.payload->'artifactRoots') <> 'array'
+  AND q.attempts < 10;
+--> statement-breakpoint
+-- Backfill durable `prefix_authorized = true` on pre-existing verified `doppler_folder` and
+-- `summary_tree_document` rows so legitimate post-org-deletion cleanup succeeds while unresolved rows fail closed.
+UPDATE public.storage_cleanup_queue q
+SET prefix_authorized = true
+WHERE q.kind = 'doppler_folder'
+  AND NOT q.prefix_authorized
+  AND q.org_id IS NOT NULL
+  AND length(btrim(q.org_id)) > 0
+  AND coalesce(public.docslurp_is_run_deletable_key(coalesce(q.target, '') || 'x'), false)
+  AND coalesce(public.docslurp_storage_key_owned_by_org(coalesce(q.target, '') || 'x', q.org_id, NULL, NULL, NULL), false)
+  AND public.docslurp_root_belongs_to_org(split_part(coalesce(q.target, ''), '/', 1), q.org_id)
+  AND NOT (
+    q.payload ? 'documentId'
+    AND EXISTS (
+      SELECT 1
+      FROM public.documents d
+      LEFT JOIN public.projects p ON p.id = d.project_id
+      WHERE d.id = q.payload->>'documentId'
+        AND coalesce(d.org_id, p.org_id) IS DISTINCT FROM q.org_id
+    )
+  );
+--> statement-breakpoint
+UPDATE public.storage_cleanup_queue q
+SET prefix_authorized = true
+WHERE q.kind = 'summary_tree_document'
+  AND NOT q.prefix_authorized
+  AND q.org_id IS NOT NULL
+  AND length(btrim(q.org_id)) > 0
+  AND jsonb_typeof(q.payload->'projectId') = 'string'
+  AND jsonb_typeof(q.payload->'documentId') = 'string'
+  AND jsonb_typeof(coalesce(q.payload->'artifactRoots', '[]'::jsonb)) = 'array'
+  AND jsonb_typeof(coalesce(q.payload->'spaces', '[]'::jsonb)) = 'array'
+  AND NOT EXISTS (
+    SELECT 1
+    FROM public.documents d
+    LEFT JOIN public.projects p ON p.id = d.project_id
+    WHERE d.id = q.payload->>'documentId'
+      AND coalesce(d.org_id, p.org_id) IS DISTINCT FROM q.org_id
+  )
+  AND NOT EXISTS (
+    SELECT 1
+    FROM jsonb_array_elements(coalesce(q.payload->'artifactRoots', '[]'::jsonb)) AS ar(val)
+    WHERE jsonb_typeof(ar.val) <> 'string'
+       OR NOT public.docslurp_is_safe_summary_tree_root(ar.val #>> '{}', q.payload->>'documentId')
+       OR NOT coalesce(public.docslurp_is_run_deletable_key((ar.val #>> '{}') || '/x'), false)
+       OR NOT coalesce(public.docslurp_storage_key_owned_by_org((ar.val #>> '{}') || '/x', q.org_id, NULL, NULL, NULL), false)
+       OR NOT public.docslurp_root_belongs_to_org(split_part(ar.val #>> '{}', '/', 1), q.org_id)
+  );
+--> statement-breakpoint
 CREATE OR REPLACE FUNCTION public.enforce_run_artifact_cleanup_queue_auth()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -5144,12 +5510,49 @@ BEGIN
       END IF;
     END IF;
 
+    -- Prevent worker roles from reopening an already-completed `pii-detect` stage row back to
+    -- non-completed states (only API retries/reprocesses reset completed PII scans).
+    IF OLD.stage_name = 'pii-detect'
+       AND OLD.status = 'completed'
+       AND NEW.status IS DISTINCT FROM 'completed' THEN
+      SELECT current_user = r.rolname
+        INTO is_table_owner
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+      WHERE c.oid = 'public.document_run_stage_states'::regclass;
+      IF NOT coalesce(is_table_owner, false)
+         AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+        RAISE EXCEPTION 'worker role cannot reopen a completed pii-detect stage state'
+          USING ERRCODE = '55000';
+      END IF;
+    END IF;
+
     IF NEW.pii_basis IS DISTINCT FROM OLD.pii_basis THEN
       IF NEW.attempts <= OLD.attempts
          OR (OLD.attempt_token IS NOT NULL AND (NEW.attempt_token IS NULL OR NEW.attempt_token IS NOT DISTINCT FROM OLD.attempt_token)) THEN
         RAISE EXCEPTION 'cannot mutate document_run_stage_states.pii_basis in place without starting a new stage attempt'
           USING ERRCODE = '23514';
       END IF;
+    END IF;
+  END IF;
+
+  -- Prevent worker roles from inserting a `processing` `pii-detect` stage row on a run that has not enabled `piiPolicy`.
+  IF TG_OP = 'INSERT' AND NEW.stage_name = 'pii-detect' AND NEW.status = 'processing' THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = 'public.document_run_stage_states'::regclass;
+    IF NOT coalesce(is_table_owner, false)
+       AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+       AND NOT EXISTS (
+         SELECT 1
+         FROM public.project_runs pr
+         WHERE pr.id = NEW.run_id
+           AND (pr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+       ) THEN
+      RAISE EXCEPTION 'worker role cannot insert processing pii-detect stage state when piiPolicy is disabled'
+        USING ERRCODE = '55000';
     END IF;
   END IF;
 

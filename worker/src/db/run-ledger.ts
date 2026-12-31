@@ -1310,10 +1310,10 @@ export class PostgresRunLedger implements CheckpointStore {
     const snapshot = { run: { ...state.run }, stage: state.stage, statuses: state.documents.map(document => document.status) };
     try {
       await this.finalizeRun(owner, "completed", async (client, logicalId) => {
-        state.run.status = "completed";
+        // Keep `project_runs.status` active (`processing`) during `writeProgressNow`, `adoptBackfillDocuments`,
+        // and `completeRunDocuments`, then publish the terminal `completed` status in the final UPDATE below.
         state.run.processedDocuments = state.run.totalDocuments;
         state.run.pagesProcessed = state.run.pagesTotal;
-        state.stage = "completed";
         for (const document of state.documents) {
           const hasFailedStage = Array.from(state.documentStages.get(document.id)?.values() ?? [])
             .some((stage) => stage.status === "failed");
@@ -1372,6 +1372,8 @@ export class PostgresRunLedger implements CheckpointStore {
               where d.run_id = project_runs.id and d.status = 'completed' and d.superseded_at is null)),
             pages_counted_at = coalesce(pages_counted_at, now()),`
           : client``;
+        state.run.status = "completed";
+        state.stage = "completed";
         await client`${stampDocuments} update project_runs set status = 'completed', stage = 'completed',
           processed_documents = total_documents, pages_processed = pages_total, ${progressColumns}
           stats = coalesce(stats, '{}'::jsonb) || ${this.toJson({ pageCharges })}::jsonb,

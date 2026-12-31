@@ -1042,10 +1042,11 @@ const CANONICAL_VECTOR_LEAF = /^vectors-([A-Za-z0-9._~%!'()*-]+)-([1-9][0-9]*)$/
  * `<lancedbRoot>/<orgId>/` (either project-scoped `<projectId>/vectors-<encodedModel>-<dim>`
  * verified via `VectorNamespaceManager.getEmbeddingLocation` round-trip, or a legacy
  * pre-0082 org-level `<leaf>` without traversal, query strings, fragments, or whitespace).
- * When `requireProjectId` is true (document cleanup & non-legacy project vector drops),
- * a valid `SAFE_ID` `projectId` is required across all URI shapes and must match the
- * project segment on 2-segment project-scoped URIs (legacy 1-segment org-level URIs
- * predate project directories and carry no project segment in the path).
+ * When `requireProjectId` is true (document cleanup), a valid `SAFE_ID` `projectId` is required
+ * across all URI shapes and must match the project segment on 2-segment project-scoped URIs.
+ * When `requireProjectId` is false (`vector_table` drops & `droppedTables` suppression, where
+ * existing production outbox payloads carry `{ uri, table }` without `projectId`), any non-empty
+ * `projectId` must still be a valid matching `SAFE_ID`.
  */
 function isOrgAnchoredLanceDbUri(
   lancedbRoot: string,
@@ -1886,12 +1887,26 @@ async function removeDocumentSummaryTree(
     roots.add(safe);
   }
   if (roots.size > 0) {
+    const rootKeys = [...roots].map((root) => `${root}/x`);
     const foreignRoots = await findForeignOwnedCleanupKeys(
       client,
-      [...roots].map((root) => ({ key: `${root}/x`, orgId })),
+      rootKeys.map((key) => ({ key, orgId })),
     );
     if (foreignRoots.size > 0) {
       throw new Error(`Refusing cross-organization summary tree artifact folder: ${row.target}`);
+    }
+    if (row.prefix_authorized !== true) {
+      const [auth] = await client<{ all_verified: boolean }[]>`
+        select not exists (
+          select 1
+          from unnest(${client.array(rootKeys)}::text[]) as rk(key)
+          where not coalesce(public.docslurp_storage_key_owned_by_org(rk.key, ${orgId}, null, null, null), false)
+             or not public.docslurp_root_belongs_to_org(split_part(rk.key, '/', 1), ${orgId})
+        ) as all_verified
+      `;
+      if (!auth?.all_verified) {
+        throw new Error(`Refusing unverified summary tree artifact folder: ${row.target}`);
+      }
     }
   }
   if (doc) {
@@ -2188,7 +2203,15 @@ export async function classifyCleanupKeyOwnership(
       select
         s.scope_idx,
         (
-          exists (
+          (
+            s.root <> s.org_id
+            and exists (
+              select 1
+              from organizations o
+              where o.id = s.root
+            )
+          )
+          or exists (
             select 1
             from project_runs r
             left join projects p on p.id = r.project_id
@@ -3233,6 +3256,17 @@ export async function drainStorageCleanupQueue(
           if (foreignDoppler.size > 0) {
             throw new Error(`Refusing cross-organization figure folder: ${row.target}`);
           }
+          if (row.prefix_authorized !== true) {
+            const [auth] = await client<{ verified: boolean }[]>`
+              select (
+                coalesce(public.docslurp_storage_key_owned_by_org(${`${row.target}x`}, ${orgId}, null, null, null), false)
+                and public.docslurp_root_belongs_to_org(split_part(${row.target}, '/', 1), ${orgId})
+              ) as verified
+            `;
+            if (!auth?.verified) {
+              throw new Error(`Refusing unverified figure folder: ${row.target}`);
+            }
+          }
           const [inUse] = await client`
             select 1 from document_assets where document_id = ${documentId} and storage_key like ${`${row.target.replace(/[\\%_]/g, (c) => `\\${c}`)}%`}
             union all
@@ -3260,11 +3294,25 @@ export async function drainStorageCleanupQueue(
               || row.target !== `${orgId}|${projectId}|${documentId}|artifact-watch`) throw new Error("Refusing malformed summary tree artifact watch");
             const roots = Array.isArray(row.payload.artifactRoots) ? row.payload.artifactRoots : [];
             if (roots.length === 0 || roots.some((root) => !safeSummaryTreeArtifactRoot(root, documentId))) throw new Error("Refusing unsafe summary tree artifact watch roots");
+            const watchKeys = (roots as string[]).map((root) => `${root}/x`);
             const foreignWatchRoots = await findForeignOwnedCleanupKeys(
               client,
-              (roots as string[]).map((root) => ({ key: `${root}/x`, orgId })),
+              watchKeys.map((key) => ({ key, orgId })),
             );
             if (foreignWatchRoots.size > 0) throw new Error("Refusing cross-organization summary tree artifact watch roots");
+            if (row.prefix_authorized !== true) {
+              const [auth] = await client<{ all_verified: boolean }[]>`
+                select not exists (
+                  select 1
+                  from unnest(${client.array(watchKeys)}::text[]) as rk(key)
+                  where not coalesce(public.docslurp_storage_key_owned_by_org(rk.key, ${orgId}, null, null, null), false)
+                     or not public.docslurp_root_belongs_to_org(split_part(rk.key, '/', 1), ${orgId})
+                ) as all_verified
+              `;
+              if (!auth?.all_verified) {
+                throw new Error("Refusing unverified summary tree artifact watch roots");
+              }
+            }
             const [doc] = await client<{ org_id: string; project_id: string; withdrawn: boolean }[]>`
               select d.org_id, d.project_id,
                 (d.purged_at is not null or coalesce((d.metadata->'pii'->>'blocked')::boolean, false)
