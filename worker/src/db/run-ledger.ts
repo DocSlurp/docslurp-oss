@@ -332,13 +332,36 @@ type ProgressWrite = {
 const CONTROL_REQUEST_STATES = ["pause_requested", "paused", "cancel_requested", "cancelled"];
 
 /** The documents of a completing run: retire obsolete rows, then mark the healthy ones completed. */
-function completeRunDocumentStatements(client: Sql<Record<string, unknown>>, runId: string, lexicalKey: boolean) {
-  return [
-    // `completeRun` keeps `project_runs.status = 'processing'` until after `completeRunDocuments`,
-    // whereas `retire_replaced_pending_documents` (`0076`) filters `r.status IN ('failed', 'completed')`.
-    // Retire any unflagged pending documents of THIS locked completing run whose canonical version
-    // already has a newer completed replacement (taking the same ordered canonical advisory locks).
-    client`
+async function completeRunDocuments(
+  client: Sql<Record<string, unknown>>,
+  runId: string,
+  lexicalKey: boolean,
+  after: readonly [PendingQuery<any>, PendingQuery<{ run_found: number; changed: number }[]>],
+): Promise<{ ids: string[]; finalized: Array<{ run_found: number; changed: number }> }> {
+  // `completeRun` keeps `project_runs.status = 'processing'` until after `completeRunDocuments`,
+  // whereas `retire_replaced_pending_documents` (`0076`) filters `r.status IN ('failed', 'completed')`.
+  // 1a. Acquire ordered canonical advisory locks in their own awaited statement FIRST so that
+  //     statement 1b below takes a fresh READ COMMITTED snapshot after any concurrent canonical
+  //     completion holding the advisory lock has committed (Architect R37).
+  const lockedScopes = await client<{ locked: unknown }[]>`
+    with pending_scopes as materialized (
+      select distinct d.project_id, d.canonical_id
+      from documents d
+      where d.run_id = ${runId}
+        and d.status in ('queued', 'processing')
+        and d.superseded_at is null
+        and d.canonical_id is not null
+        and d.org_id is not null
+      order by d.project_id, d.canonical_id
+    )
+    select pg_advisory_xact_lock(hashtextextended(ps.project_id || ':' || ps.canonical_id, 0)) as locked
+    from pending_scopes ps
+  `;
+  // 1b. With all canonical advisory locks held, resolve the newest completed `(created_at, id)`
+  //     ONCE per distinct `(org_id, project_id, canonical_id)` scope (avoiding quadratic per-row
+  //     candidate scans when many pending versions share one canonical ID; Performance R37).
+  if (lockedScopes.length > 0) {
+    await client`
       with pending_scopes as materialized (
         select distinct d.org_id, d.project_id, d.canonical_id
         from documents d
@@ -347,34 +370,34 @@ function completeRunDocumentStatements(client: Sql<Record<string, unknown>>, run
           and d.superseded_at is null
           and d.canonical_id is not null
           and d.org_id is not null
-        order by d.project_id, d.canonical_id, d.org_id
       ),
-      locked_scopes as materialized (
+      latest_completed as materialized (
         select ps.org_id, ps.project_id, ps.canonical_id,
-               pg_advisory_xact_lock(hashtextextended(ps.project_id || ':' || ps.canonical_id, 0))
+               newer.id as replacement_id,
+               newer.created_at as replacement_created_at
         from pending_scopes ps
-      ),
-      replacements as (
-        select old.id, newer.id as replacement_id
-        from documents old
-        join locked_scopes ls
-          on ls.org_id = old.org_id
-         and ls.project_id = old.project_id
-         and ls.canonical_id = old.canonical_id
         cross join lateral (
-          select candidate.id
+          select candidate.id, candidate.created_at
           from documents candidate
-          where candidate.org_id = old.org_id
-            and candidate.project_id = old.project_id
-            and candidate.canonical_id = old.canonical_id
+          where candidate.org_id = ps.org_id
+            and candidate.project_id = ps.project_id
+            and candidate.canonical_id = ps.canonical_id
             and candidate.status = 'completed'
-            and (candidate.created_at, candidate.id) > (old.created_at, old.id)
           order by candidate.created_at desc, candidate.id desc
           limit 1
         ) newer
+      ),
+      replacements as (
+        select old.id, lc.replacement_id
+        from documents old
+        join latest_completed lc
+          on lc.org_id = old.org_id
+         and lc.project_id = old.project_id
+         and lc.canonical_id = old.canonical_id
         where old.run_id = ${runId}
           and old.status in ('queued', 'processing')
           and old.superseded_at is null
+          and (lc.replacement_created_at, lc.replacement_id) > (old.created_at, old.id)
       )
       update documents d
       set status = 'cancelled',
@@ -385,41 +408,30 @@ function completeRunDocumentStatements(client: Sql<Record<string, unknown>>, run
           updated_at = now()
       from replacements
       where d.id = replacements.id
-    `,
-    // Legacy retries may already contain obsolete queued rows. They were not
-    // hydrated or processed; retire them instead of declaring them completed.
-    client`
-      update documents set status = 'cancelled', lexical_searchable_at = null, ${lexicalKey ? client`lexical_index_key = null,` : client``} updated_at = now()
-      where run_id = ${runId} and superseded_at is not null
-        and status in ('queued', 'processing')
-    `,
-    client<{ id: string }[]>`
-      update documents
-      set status = 'completed',
-          updated_at = now()
-      where run_id = ${runId}
-        and superseded_at is null
-        and status not in ('failed', 'cancelled', 'pii_blocked')
-        and not exists (
-          select 1 from document_run_stage_states stage_state
-          where stage_state.document_id = documents.id
-            and stage_state.run_id = documents.run_id
-            and stage_state.status = 'failed'
-        )
-      returning id
-    `,
-  ] as const;
-}
-
-async function completeRunDocuments(
-  client: Sql<Record<string, unknown>>,
-  runId: string,
-  lexicalKey: boolean,
-  after: readonly [PendingQuery<any>, PendingQuery<{ run_found: number; changed: number }[]>],
-): Promise<{ ids: string[]; finalized: Array<{ run_found: number; changed: number }> }> {
-  const [retire, cancel, completed] = completeRunDocumentStatements(client, runId, lexicalKey);
-  await retire;
-  await cancel;
+    `;
+  }
+  // Legacy retries may already contain obsolete queued rows. They were not
+  // hydrated or processed; retire them instead of declaring them completed.
+  await client`
+    update documents set status = 'cancelled', lexical_searchable_at = null, ${lexicalKey ? client`lexical_index_key = null,` : client``} updated_at = now()
+    where run_id = ${runId} and superseded_at is not null
+      and status in ('queued', 'processing')
+  `;
+  const completed = client<{ id: string }[]>`
+    update documents
+    set status = 'completed',
+        updated_at = now()
+    where run_id = ${runId}
+      and superseded_at is null
+      and status not in ('failed', 'cancelled', 'pii_blocked')
+      and not exists (
+        select 1 from document_run_stage_states stage_state
+        where stage_state.document_id = documents.id
+          and stage_state.run_id = documents.run_id
+          and stage_state.status = 'failed'
+      )
+    returning id
+  `;
   // Pipelined: sent together, run in order on the transaction's connection.
   completed.execute();
   for (const statement of after) statement.execute();
