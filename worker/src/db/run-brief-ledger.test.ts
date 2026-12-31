@@ -2422,20 +2422,28 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`delete from documents where id = 'd15_o2_seeded'`;
     await sql`delete from document_cleanup_queue where document_id = 'd15_o2_seeded'`;
 
-    // Architect R14: Legacy document with d.org_id IS NULL and vector-only cleanup insert as docslurp_worker succeeds!
+    // Architect R14: Legacy document with d.org_id IS NULL on a purged doc/run and vector-only cleanup insert as docslurp_worker succeeds!
     await sql`
-      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-      values ('d15_legacy_nullorg', null, 'u1', 'p1', null, 'legacy.pdf', 'application/pdf', 'u1/r_leg/raw/legacy.pdf', 'completed', 1)
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, purged_at)
+      values ('d15_legacy_nullorg', null, 'u1', 'p1', null, 'legacy.pdf', 'application/pdf', 'u1/r_leg/raw/legacy.pdf', 'completed', 1, now())
+    `;
+    await sql`
+      insert into vector_indexes (id, document_id, backend, bucket, path, embedding_model, dimension)
+      values ('vi_d15_leg', 'd15_legacy_nullorg', 'lancedb', 'b', 'p', 'mvidia-embed', 4)
     `;
     await sql.begin(async (tx) => {
       await tx`set local role docslurp_worker`;
       await tx`
         insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key, delete_source, vector_targets)
-        select d.id, coalesce(d.org_id, ''), d.user_id, d.project_id, d.run_id, d.source_key, false, '[]'::jsonb
+        select d.id, coalesce(d.org_id, ''), d.user_id, d.project_id, d.run_id, d.source_key, false,
+          jsonb_agg(distinct jsonb_build_object('backend', vi.backend, 'embeddingModel', vi.embedding_model, 'dimension', vi.dimension))
         from documents d
+        join vector_indexes vi on vi.document_id = d.id
         where d.id = 'd15_legacy_nullorg'
+        group by d.id
       `;
     });
+    await sql`delete from vector_indexes where document_id = 'd15_legacy_nullorg'`;
     await sql`delete from document_cleanup_queue where document_id = 'd15_legacy_nullorg'`;
     await sql`delete from documents where id = 'd15_legacy_nullorg'`;
     await sql`delete from document_cleanup_queue where document_id = 'd15_legacy_nullorg'`;
@@ -3411,6 +3419,116 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     }
     expect(r21DeletedVectorUris).toEqual([]);
     await sql`delete from document_cleanup_queue where document_id = 'd21_xorg_uri'`;
+
+    // 7k. Round 22 regressions (Architect R21 HIGH/MEDIUM + Adversarial R21-B1/B2/B3):
+    //     - R21-B1 & Architect R21 MEDIUM: Multi-project DELETE with legacy null-org runs authorizes ALL projects' runs
+    //       without any custom GUCs, and set_config cannot spoof docslurp_storage_key_owned_by_org.
+    await sql`
+      insert into projects (id, org_id, user_id, name)
+      values ('p22_m1', 'o1', 'u1', 'Multi 1'), ('p22_m2', 'o1', 'u1', 'Multi 2')
+    `;
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values
+        ('r22_m1', 'o1', 'u1', 'p22_m1', 'ingest', 'completed', 'completed', 'gen-22-1'),
+        ('r22_m2', 'o1', 'u1', 'p22_m2', 'ingest', 'completed', 'completed', 'gen-22-2')
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local session_replication_role = replica`;
+      await tx`update project_runs set org_id = null where id in ('r22_m1', 'r22_m2')`;
+    });
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_app`;
+      await tx`delete from projects where id in ('p22_m1', 'p22_m2')`;
+    });
+    const r22MultiScq = await sql<{ target: string; org_id: string; prefix_authorized: boolean; seg2_verified: boolean }[]>`
+      select target, org_id, prefix_authorized, seg2_verified
+      from storage_cleanup_queue
+      where target in ('u1/r22_m1/', 'u1/r22_m2/')
+      order by target asc
+    `;
+    expect(r22MultiScq).toEqual([
+      { target: "u1/r22_m1/", org_id: "o1", prefix_authorized: true, seg2_verified: true },
+      { target: "u1/r22_m2/", org_id: "o1", prefix_authorized: true, seg2_verified: true },
+    ]);
+    await sql`delete from storage_cleanup_queue where target in ('u1/r22_m1/', 'u1/r22_m2/')`;
+
+    //     - R21-B2: isOrgAnchoredLanceDbUri rejects percent-encoded traversal, query strings, fragments, and untrimmed whitespace.
+    await sql`
+      insert into document_cleanup_queue (
+        document_id, org_id, project_id, user_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids, not_before
+      ) values (
+        'd22_uri_trav', 'o1', 'p1', 'u1', 'r1', null,
+        false, false, false,
+        '[
+          {"backend":"lancedb","uri":"/tmp/lancedb/o1/%2e%2e/o2/p2/vectors-m-4","table":"chunks"},
+          {"backend":"lancedb","uri":"/tmp/lancedb/o1/p1/vectors-m-4?region=evil","table":"chunks"},
+          {"backend":"lancedb","uri":"/tmp/lancedb/o1/p1/vectors-m-4#frag","table":"chunks"},
+          {"backend":"lancedb","uri":" /tmp/lancedb/o1/p1/vectors-m-4","table":"chunks"}
+        ]'::jsonb,
+        '{}', '{}', now()
+      )
+    `;
+    const r22DeletedVectorUris: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainDocumentCleanupQueue(
+        sql as never,
+        { bucket: "b", listKeys: async () => ({ keys: [] }), deleteKeys: async () => {} },
+        {
+          graceSeconds: 0,
+          batchSize: 10,
+          deleteSources: true,
+          lancedbRoot: "/tmp/lancedb",
+          deleteVectorRows: async (args) => { r22DeletedVectorUris.push(args.uri); },
+        },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r22DeletedVectorUris).toEqual([]);
+    await sql`delete from document_cleanup_queue where document_id = 'd22_uri_trav'`;
+
+    //     - R21-B3: Worker cannot insert live-doc vector cleanup, empty vector_targets, far-future not_before,
+    //       or stamp artifacts_purged_at on a non-terminal run (all 55000).
+    await sql`
+      insert into vector_indexes (id, document_id, backend, bucket, path, embedding_model, dimension)
+      values ('vi_d_other_22', 'd_other', 'lancedb', 'b', 'p', 'mvidia-embed', 4)
+      on conflict do nothing
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Cannot mark a processing run as artifact-purged.
+      await expect(
+        tx.savepoint((sp) => sp`update project_runs set artifacts_purged_at = now() where id = 'r_other'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Cannot insert vector cleanup for a live un-purged document/run.
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_cleanup_queue (
+            document_id, org_id, project_id, user_id, run_id, source_key,
+            delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids
+          ) values (
+            'd_other', 'o2', 'p2', 'u2', 'r_other', 'k3',
+            false, false, false, '[{"backend":"lancedb","embeddingModel":"mvidia-embed","dimension":4}]'::jsonb, '{}', '{}'
+          )
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Cannot insert far-future not_before trap or empty vector_targets.
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_cleanup_queue (
+            document_id, org_id, project_id, user_id, run_id, source_key,
+            delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids, not_before
+          ) values (
+            'd_other', 'o2', 'p2', 'u2', 'r_other', 'k3',
+            false, false, false, '[]'::jsonb, '{}', '{}', '9999-12-31T00:00:00Z'::timestamptz
+          )
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`delete from vector_indexes where document_id = 'd_other'`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

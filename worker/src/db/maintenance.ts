@@ -702,7 +702,7 @@ export class Maintenance {
         r.id as run_id,
         r.execution_generation,
         r.user_id,
-        r.org_id,
+        coalesce(r.org_id, w.org_id) as org_id,
         r.project_id,
         w.name as project_name
       from project_runs r
@@ -950,6 +950,16 @@ export class Maintenance {
           if (hasPages) {
             await client`delete from document_pages where run_id = ${row.run_id}`;
           }
+          // Stamp `artifacts_purged_at` BEFORE inserting vector-only `document_cleanup_queue` rows
+          // so the DB trigger verifies the run is already artifact-purged before permitting worker vector cleanup.
+          await client`
+            update project_runs
+            set
+              artifacts_purged_at = now(),
+              updated_at = now()
+            where id = ${row.run_id}
+              and execution_generation is not distinct from ${row.execution_generation}::text
+          `;
           if (hasVectorIndexes) {
             await client`
               insert into document_cleanup_queue (
@@ -973,14 +983,6 @@ export class Maintenance {
               )
             `;
           }
-          await client`
-            update project_runs
-            set
-              artifacts_purged_at = now(),
-              updated_at = now()
-            where id = ${row.run_id}
-              and execution_generation is not distinct from ${row.execution_generation}::text
-          `;
           let queueRowId: string | null = null;
           if (manifestKeys.length > 0) {
             if (!hasRunArtifactCleanupQueue || !row.org_id) {
@@ -1058,7 +1060,7 @@ export class Maintenance {
         r.id as run_id,
         r.execution_generation,
         r.user_id,
-        r.org_id,
+        coalesce(r.org_id, w.org_id) as org_id,
         r.project_id,
         w.name as project_name
       from project_runs r

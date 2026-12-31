@@ -220,12 +220,7 @@ BEGIN
           ) prp ON pr.org_id IS NULL
           WHERE pr.id = second_seg
             AND pr.user_id = root_seg
-            AND coalesce(
-              pr.org_id,
-              prp.org_id,
-              CASE WHEN current_setting('docslurp.deleting_project_id', true) = pr.project_id
-                   THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
-            ) = p_org_id
+            AND coalesce(pr.org_id, prp.org_id) = p_org_id
         )
         OR EXISTS (
           SELECT 1
@@ -235,12 +230,7 @@ BEGIN
           ) dp ON d.org_id IS NULL
           WHERE d.run_id = second_seg
             AND d.user_id = root_seg
-            AND coalesce(
-              d.org_id,
-              dp.org_id,
-              CASE WHEN current_setting('docslurp.deleting_project_id', true) = d.project_id
-                   THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
-            ) = p_org_id
+            AND coalesce(d.org_id, dp.org_id) = p_org_id
         )
       )
     )
@@ -258,12 +248,7 @@ BEGIN
         SELECT 1 FROM public.project_runs sr
         LEFT JOIN public.projects sp ON sp.id = sr.project_id
         WHERE sr.id = second_seg
-          AND coalesce(
-            sr.org_id,
-            sp.org_id,
-            CASE WHEN current_setting('docslurp.deleting_project_id', true) = sr.project_id
-                 THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
-          ) = p_org_id
+          AND coalesce(sr.org_id, sp.org_id) = p_org_id
       )
       OR EXISTS (
         SELECT 1 FROM public.upload_sessions sus
@@ -625,6 +610,7 @@ BEGIN
   END IF;
 
   IF OLD.artifacts_purged_at IS NOT NULL
+     OR (OLD.artifacts_purged_at IS NULL AND NEW.artifacts_purged_at IS NOT NULL)
      OR NEW.id IS DISTINCT FROM OLD.id
      OR NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix
      OR NEW.extract_id IS DISTINCT FROM OLD.extract_id
@@ -645,6 +631,14 @@ BEGIN
          OR NEW.project_id IS DISTINCT FROM OLD.project_id
          OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
         RAISE EXCEPTION 'runtime role cannot mutate project_runs identity or tenant ownership columns (id, org_id, project_id, user_id)'
+          USING ERRCODE = '55000';
+      END IF;
+      -- Worker roles cannot stamp artifacts_purged_at on a non-terminal run.
+      IF OLD.artifacts_purged_at IS NULL
+         AND NEW.artifacts_purged_at IS NOT NULL
+         AND NEW.status NOT IN ('completed', 'failed')
+         AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+        RAISE EXCEPTION 'worker role cannot mark a non-terminal run as artifact-purged'
           USING ERRCODE = '55000';
       END IF;
       -- Worker roles never write `creation_source_keys`, `pipeline`, `storage_prefix`, or `extract_id`
@@ -1303,7 +1297,10 @@ BEGIN
     artifact_uris = ARRAY(SELECT DISTINCT unnest(document_cleanup_queue.artifact_uris || excluded.artifact_uris)),
     kg_node_ids = ARRAY(SELECT DISTINCT unnest(document_cleanup_queue.kg_node_ids || excluded.kg_node_ids)),
     user_root_authorized = excluded.user_root_authorized,
-    not_before = greatest(document_cleanup_queue.not_before, excluded.not_before),
+    not_before = least(
+      greatest(document_cleanup_queue.not_before, excluded.not_before),
+      now() + interval '15 minutes'
+    ),
     attempts = 0,
     last_error = NULL;
 
@@ -1344,7 +1341,9 @@ BEGIN
            OR NEW.shares_vectors IS DISTINCT FROM false
            OR cardinality(coalesce(NEW.artifact_uris, '{}'::text[])) > 0
            OR cardinality(coalesce(NEW.kg_node_ids, '{}'::text[])) > 0
+           OR NEW.not_before > now() + interval '15 minutes'
            OR jsonb_typeof(coalesce(NEW.vector_targets, '[]'::jsonb)) <> 'array'
+           OR jsonb_array_length(coalesce(NEW.vector_targets, '[]'::jsonb)) = 0
            OR EXISTS (
              SELECT 1
              FROM jsonb_array_elements(coalesce(NEW.vector_targets, '[]'::jsonb)) AS vt(elem)
@@ -1366,6 +1365,7 @@ BEGIN
              LEFT JOIN public.project_runs r ON r.id = d.run_id
              LEFT JOIN public.projects p ON p.id = d.project_id
              WHERE d.id = NEW.document_id
+               AND (r.artifacts_purged_at IS NOT NULL OR d.purged_at IS NOT NULL)
                AND coalesce(NEW.org_id, '') IN (
                  coalesce(d.org_id, r.org_id, ''),
                  coalesce(d.org_id, r.org_id, p.org_id, '')
@@ -1375,7 +1375,7 @@ BEGIN
                AND d.run_id IS NOT DISTINCT FROM NEW.run_id
                AND d.source_key IS NOT DISTINCT FROM NEW.source_key
            ) THEN
-          RAISE EXCEPTION 'worker role direct document_cleanup_queue insert must be vector-only and match the live document record'
+          RAISE EXCEPTION 'worker role direct document_cleanup_queue insert must be vector-only, bounded, and backed by a purged run or document'
             USING ERRCODE = '55000';
         END IF;
       END IF;
@@ -1459,6 +1459,7 @@ BEGIN
      OR NEW.shares_vectors IS DISTINCT FROM OLD.shares_vectors
      OR (NEW.vector_targets IS DISTINCT FROM OLD.vector_targets AND NEW.vector_targets <> '[]'::jsonb)
      OR (NEW.kg_node_ids IS DISTINCT FROM OLD.kg_node_ids AND cardinality(coalesce(NEW.kg_node_ids, '{}'::text[])) > 0)
+     OR NEW.not_before > now() + interval '1 day' + interval '5 minutes'
      OR NEW.artifact_uris IS DISTINCT FROM OLD.artifact_uris
      OR NEW.user_root_authorized IS DISTINCT FROM OLD.user_root_authorized THEN
     RAISE EXCEPTION 'worker role cannot mutate document_cleanup_queue authorization fields'
@@ -1520,23 +1521,53 @@ ALTER TABLE public.storage_cleanup_queue
   ADD COLUMN IF NOT EXISTS prefix_authorized boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS seg2_verified boolean NOT NULL DEFAULT false;
 --> statement-breakpoint
--- Backfill missing `project_runs.org_id` from `projects.org_id`, and publish transaction-local
--- deleting project context in `BEFORE DELETE ON projects` so cascading `project_runs` deletion
--- preserves org scope even for any legacy null-org run.
-UPDATE public.project_runs r
-SET org_id = p.org_id
-FROM public.projects p
-WHERE r.org_id IS NULL
-  AND p.id = r.project_id
-  AND p.org_id IS NOT NULL;
---> statement-breakpoint
+-- Before a project is deleted (including multi-project DELETE statements), enqueue storage cleanup
+-- for any legacy `project_runs` row with `org_id IS NULL` while `OLD` is still present in `projects`
+-- (zero spoofable session GUCs and zero migration-time `UPDATE project_runs` policy-trigger aborts).
 CREATE OR REPLACE FUNCTION public.record_deleting_project_org() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 BEGIN
-  PERFORM set_config('docslurp.deleting_project_id', coalesce(OLD.id, ''), true);
-  PERFORM set_config('docslurp.deleting_project_org_id', coalesce(OLD.org_id, ''), true);
+  IF OLD.org_id IS NOT NULL AND length(btrim(OLD.org_id)) > 0 THEN
+    INSERT INTO public.storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+    SELECT 'storage_prefix', OLD.org_id, owners.user_id || '/' || r.id || '/',
+      jsonb_build_object('projectId', r.project_id),
+      CASE WHEN owners.user_id = r.user_id THEN coalesce((
+        SELECT array_agg(DISTINCT uri) FROM (
+          SELECT artifact.value AS uri FROM jsonb_each_text(coalesce(r.artifacts, '{}'::jsonb)) AS artifact(key, value)
+          UNION
+          SELECT stage.artifact_uri FROM public.project_run_stage_states stage WHERE stage.run_id = r.id
+        ) uris WHERE uri IS NOT NULL AND uri <> ''
+      ), '{}'::text[]) ELSE '{}'::text[] END,
+      'run_deleted',
+      now() + CASE WHEN r.status IN ('queued', 'processing') THEN interval '15 minutes' ELSE interval '0' END
+    FROM public.project_runs r
+    CROSS JOIN LATERAL (
+      SELECT r.user_id AS user_id
+      UNION
+      SELECT d.user_id FROM public.documents d WHERE d.run_id = r.id
+    ) AS owners
+    WHERE r.project_id = OLD.id
+      AND r.org_id IS NULL
+      AND owners.user_id IS NOT NULL
+    ON CONFLICT (kind, target) DO UPDATE SET
+      org_id = excluded.org_id,
+      payload = excluded.payload,
+      reason = CASE
+        WHEN storage_cleanup_queue.org_id IS NOT DISTINCT FROM excluded.org_id
+             AND storage_cleanup_queue.reason = 'run_creation'
+        THEN storage_cleanup_queue.reason
+        ELSE excluded.reason
+      END,
+      artifact_uris = CASE
+        WHEN storage_cleanup_queue.org_id IS DISTINCT FROM excluded.org_id THEN excluded.artifact_uris
+        ELSE ARRAY(SELECT DISTINCT unnest(storage_cleanup_queue.artifact_uris || excluded.artifact_uris))
+      END,
+      not_before = greatest(storage_cleanup_queue.not_before, excluded.not_before),
+      attempts = 0,
+      last_error = NULL;
+  END IF;
   RETURN OLD;
 END;
 $$;
@@ -1557,21 +1588,16 @@ END;
 $$;
 --> statement-breakpoint
 -- Redefine `enqueue_run_storage_cleanup()` so ON CONFLICT updates `org_id` and `payload` from the
--- actually deleting run, preserves `run_creation` reason on same-org conflict, and resets
--- `reason`/`artifact_uris` when `org_id` changes, preventing a stale unverified row from another
--- org from hijacking a shared-user run's cleanup prefix.
+-- actually deleting run, preserves `run_creation` reason on same-org conflict, skips overwriting
+-- a verified row already enqueued by `trg_record_deleting_project_org` when `eff_org_id IS NULL`,
+-- and resets `reason`/`artifact_uris` when `org_id` changes.
 CREATE OR REPLACE FUNCTION public.enqueue_run_storage_cleanup() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
   grace interval := CASE WHEN OLD.status IN ('queued', 'processing') THEN interval '15 minutes' ELSE interval '0' END;
-  eff_org_id text := coalesce(
-    OLD.org_id,
-    (SELECT p.org_id FROM public.projects p WHERE p.id = OLD.project_id),
-    CASE WHEN current_setting('docslurp.deleting_project_id', true) = OLD.project_id
-         THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
-  );
+  eff_org_id text := coalesce(OLD.org_id, (SELECT p.org_id FROM public.projects p WHERE p.id = OLD.project_id));
 BEGIN
   INSERT INTO public.storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
   SELECT 'storage_prefix', eff_org_id, owners.user_id || '/' || OLD.id || '/',
@@ -1591,6 +1617,17 @@ BEGIN
     SELECT d.user_id FROM public.documents d WHERE d.run_id = OLD.id
   ) AS owners(user_id)
   WHERE owners.user_id IS NOT NULL
+    AND (
+      eff_org_id IS NOT NULL
+      OR NOT EXISTS (
+        SELECT 1
+        FROM public.storage_cleanup_queue q
+        WHERE q.kind = 'storage_prefix'
+          AND q.target = owners.user_id || '/' || OLD.id || '/'
+          AND q.org_id IS NOT NULL
+          AND q.seg2_verified = true
+      )
+    )
   ON CONFLICT (kind, target) DO UPDATE SET
     org_id = excluded.org_id,
     payload = excluded.payload,
@@ -1671,24 +1708,14 @@ BEGIN
             LEFT JOIN public.projects rp ON rp.id = r.project_id
             WHERE r.id = target_seg2
               AND r.user_id = target_root
-              AND coalesce(
-                r.org_id,
-                rp.org_id,
-                CASE WHEN current_setting('docslurp.deleting_project_id', true) = r.project_id
-                     THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
-              ) = NEW.org_id
+              AND coalesce(r.org_id, rp.org_id) = NEW.org_id
           )
           OR EXISTS (
             SELECT 1 FROM public.documents d
             LEFT JOIN public.projects dp ON dp.id = d.project_id
             WHERE d.run_id = target_seg2
               AND d.user_id = target_root
-              AND coalesce(
-                d.org_id,
-                dp.org_id,
-                CASE WHEN current_setting('docslurp.deleting_project_id', true) = d.project_id
-                     THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
-              ) = NEW.org_id
+              AND coalesce(d.org_id, dp.org_id) = NEW.org_id
           )
         )
       )
@@ -1706,12 +1733,7 @@ BEGIN
         SELECT 1 FROM public.project_runs sr
         LEFT JOIN public.projects sp ON sp.id = sr.project_id
         WHERE sr.id = target_seg2
-          AND coalesce(
-            sr.org_id,
-            sp.org_id,
-            CASE WHEN current_setting('docslurp.deleting_project_id', true) = sr.project_id
-                 THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
-          ) = NEW.org_id
+          AND coalesce(sr.org_id, sp.org_id) = NEW.org_id
       )
       OR EXISTS (
         SELECT 1 FROM public.upload_sessions sus
@@ -2600,9 +2622,11 @@ BEGIN
     -- Worker roles cannot link updated documents to cross-org documents via reuse/dedup/version columns.
     -- Validate only columns that actually changed (or all five if org_id/project_id changed) so an
     -- unchanged historical `reindex_of` pointer to a deleted predecessor never blocks unrelated updates.
+    -- Uses scalar `count(*) > 0` so PostgreSQL plans a Merge/Hash Join on the unindexed transition
+    -- tables (`new_rows`/`old_rows`) instead of a quadratic Nested Loop under `EXISTS`.
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
-       AND EXISTS (
-         SELECT 1
+       AND (
+         SELECT count(*)
          FROM new_rows n
          JOIN old_rows o ON o.id = n.id
          LEFT JOIN public.projects p ON p.id = n.project_id
@@ -2627,7 +2651,7 @@ BEGIN
              OR coalesce(n.org_id, p.org_id) IS NULL
              OR coalesce(td.org_id, tp.org_id) IS DISTINCT FROM coalesce(n.org_id, p.org_id)
            )
-       ) THEN
+       ) > 0 THEN
       RAISE EXCEPTION 'worker role cannot link documents to cross-organization documents'
         USING ERRCODE = '55000';
     END IF;

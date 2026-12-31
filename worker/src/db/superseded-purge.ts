@@ -1039,13 +1039,33 @@ const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 function isOrgAnchoredLanceDbUri(lancedbRoot: string, orgId: string, uri: string): boolean {
   if (!SAFE_ID.test(orgId)) return false;
   const trimmedRoot = lancedbRoot.trim().replace(/\/+$/, "");
-  const trimmedUri = uri.trim();
-  if (!trimmedRoot || !trimmedUri || /[\x00-\x1f\x7f\\]/.test(trimmedUri)) return false;
+  if (!trimmedRoot || !uri || uri !== uri.trim() || /[\x00-\x1f\x7f\\?#]/.test(uri)) return false;
   const prefix = `${trimmedRoot}/${orgId}/`;
-  if (!trimmedUri.startsWith(prefix) || trimmedUri.length <= prefix.length) return false;
-  const suffix = trimmedUri.slice(prefix.length);
+  if (!uri.startsWith(prefix) || uri.length <= prefix.length) return false;
+  const suffix = uri.slice(prefix.length);
+  if (suffix.endsWith("/")) return false;
   const segs = suffix.split("/");
-  return segs.every((s) => s !== "" && s !== "." && s !== "..");
+  for (let i = 0; i < segs.length; i += 1) {
+    const raw = segs[i] ?? "";
+    if (!raw || raw === "." || raw === "..") return false;
+    // All directory segments before the final database leaf must be strict SAFE_IDs (zero percent-encoding).
+    if (i < segs.length - 1) {
+      if (!SAFE_ID.test(raw)) return false;
+      continue;
+    }
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(raw);
+    } catch {
+      return false;
+    }
+    if (!decoded || decoded === "." || decoded === ".." || /[\/\\\x00-\x1f\x7f?#]/.test(decoded)) {
+      return false;
+    }
+    // Reject double-encoded or standalone dot-segment traversal in the leaf segment.
+    if (/(^|[\/\\])\.\.?([\/\\]|$)/.test(decoded)) return false;
+  }
+  return true;
 }
 
 /** A queued vector target in its project's LanceDB database; null when it cannot be resolved safely. */
