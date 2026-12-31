@@ -4724,14 +4724,21 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         ('r27_pii_act', 'd29-fp-comp', 'pii-detect', 'completed', 1, 'tok-fp-1', '{"firstPass":{"markdown":"v1","markdownSha256":"abc"}}'::jsonb),
         ('r27_pii_act', 'd29-fp-comp', 'index', 'completed', 1, 'tok-fp-idx', '{"firstPass":{"markdown":"v1","markdownSha256":"abc"}}'::jsonb),
         ('r27_pii_act', 'd29-ord-comp', 'pii-detect', 'completed', 1, 'tok-ord-1', '{}'::jsonb),
-        ('r27_pii_act', 'd29-ord-comp', 'extract-markdown', 'processing', 1, 'tok-ext-1', '{}'::jsonb)
+        ('r27_pii_act', 'd29-ord-comp', 'extract-markdown', 'processing', 1, 'tok-ext-1', '{}'::jsonb),
+        ('r27_pii_act', 'd28-0169', 'pii-detect', 'processing', 1, 'tok-0169-1', '{}'::jsonb)
     `;
     await sql`
       insert into document_summary_trees (document_id, org_id, project_id, run_id, status, build_generation)
       values
         ('d_done', 'o1', 'p1', 'r_done', 'ready', 2),
-        ('d28-0169', 'o2', 'p2', 'r27_pii_act', 'ready', 1)
+        ('d28-0169', 'o2', 'p2', 'r27_pii_act', 'ready', 1),
+        ('d29-ord-comp', 'o2', 'p2', 'r27_pii_act', 'ready', 2)
       on conflict (document_id) do update set status = 'ready', build_generation = excluded.build_generation
+    `;
+    await sql`
+      insert into document_summary_tree_nodes (id, document_id, org_id, project_id, run_id, node_hash, level, parent_id, ordinal, status, chunk_start, chunk_end, page_start, page_end)
+      values ('n31-done', 'd_done', 'o1', 'p1', 'r_done', 'h31', 1, null, 0, 'ready', 0, 1, 1, 1)
+      on conflict (id) do nothing
     `;
     await sql`
       insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
@@ -4995,6 +5002,78 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         values ('summary_tree_document', 'o1', 'o1|p1|d_done', '{"projectId":"p1","documentId":"d_done","generation":1,"artifactRoots":["u1/r_done/summary-tree/d_done"]}'::jsonb, 'stale_retry')
         on conflict (kind, target) do update set reason = excluded.reason
       `);
+      // Adversarial R30 BLOCKER 1/2/3 + 3E-1b + Architect R30 HIGH 1:
+      // * 3G-1: ready -> building on terminal r_done without active run or summary_tree_jobs is refused (55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_summary_trees
+          set status = 'building', build_owner = 'evil', build_generation = 3
+          where document_id = 'd_done'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * 3G-4: Cross-org/project INSERT into document_summary_trees is refused (55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_summary_trees (document_id, org_id, project_id, run_id, status, build_generation)
+          values ('d27_comp', 'o2', 'p2', 'r_done', 'ready', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * 3G-5: Direct worker DELETE on document_summary_tree_nodes of live ready tree is refused (55000).
+      await expect(
+        tx.savepoint((sp) => sp`delete from document_summary_tree_nodes where document_id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * Direct worker INSERT into summary_tree_jobs is refused (55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into summary_tree_jobs (id, org_id, project_id, status)
+          values ('stj31-forged', 'o1', 'p1', 'running')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * 3G-2 / 3G-2b: Forged worker INSERT into pii_detections on committed non-PII run is refused (55000).
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into pii_detections (id, document_id, run_id, pattern_type, matched_prefix, redacted)
+          values ('pd31-forged', 'd_done', 'r_done', 'ssn', '123-45', true)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * 3G-3: Clean completed doc on PII-enabled run without active scan or PII metadata cannot be flipped to pii-withheld.
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_summary_trees set status = 'partial', error = 'pii-withheld'
+          where document_id = 'd29-ord-comp'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * 2M-2: Completed full-mode doc on active PII run without active pii-detect stage cannot mutate metadata.pii.
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set metadata = '{"pii":{"redacted":true}}'::jsonb where id = 'd29-ord-comp'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * 3E-1b: Worker cannot insert pre-archived document.
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, archived_at, page_count)
+          values ('d31-arch', 'o2', 'u2', 'p2', 'r27_pii_act', 'a.pdf', 'application/pdf', 'u2/r27_pii_act/raw/a.pdf', 'processing', now(), 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * Architect R30 HIGH 1: Pre-build partial outcomes (node-cap, embedding-space-mismatch, leaf-vectors-unusable)
+      //   succeed from ready under docslurp_worker, AND storage_cleanup_queue still refuses cleanup on the partial tree!
+      for (const preBuildReason of ["leaf-vectors-unusable", "embedding-space-mismatch", "node-cap"]) {
+        await tx.savepoint(async (sp) => {
+          await sp`
+            update document_summary_trees
+            set status = 'partial', error = ${preBuildReason}, build_owner = null, built_at = null, root_node_id = null
+            where document_id = 'd_done'
+          `;
+          await expect(
+            sp.savepoint((sp2) => sp2`
+              insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+              values ('summary_tree_document', 'o1', 'o1|p1|d_done', '{"projectId":"p1","documentId":"d_done","generation":1,"artifactRoots":["u1/r_done/summary-tree/d_done"]}'::jsonb, 'forged_stale')
+            `),
+          ).rejects.toMatchObject({ code: "55000" });
+          await sp`update document_summary_trees set status = 'ready', error = null where document_id = 'd_done'`;
+        });
+      }
     });
     // Adversarial R28 BLOCKER 3 (3B + 3D): null generation & null spaces on pre-existing owner-seeded row
     // strip generation (staying unconditional) and do not crash with 22023 scalar error on worker UPDATE!
@@ -5021,7 +5100,8 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       expect(nullGenRow?.has_gen).toBe(false);
     });
     await sql`delete from storage_cleanup_queue where target in ('o1|p1|d_done', 'o2|p2|d27_nogen', 'o2|p2|d28-0169', 'o2|p2|d29-nullgen')`;
-    await sql`delete from document_summary_trees where document_id in ('d_done', 'd28-0169')`;
+    await sql`delete from document_summary_tree_nodes where id = 'n31-done'`;
+    await sql`delete from document_summary_trees where document_id in ('d_done', 'd28-0169', 'd29-ord-comp')`;
     await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169')`;
     await sql`delete from project_runs where id in ('r27_comp', 'r27_n1_comp', 'r27_pii_act')`;
     await sql`delete from document_cleanup_queue where document_id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169')`;

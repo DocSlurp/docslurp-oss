@@ -3338,8 +3338,9 @@ export async function drainStorageCleanupQueue(
             try {
               [doc] = await client<{ org_id: string; project_id: string; withdrawn: boolean }[]>`
                 select d.org_id, d.project_id,
-                  (d.purged_at is not null or coalesce((d.metadata->'pii'->>'blocked')::boolean, false)
-                   or coalesce((d.metadata->'pii'->>'redacted')::boolean, false)
+                  (d.purged_at is not null
+                   or (d.metadata->'pii'->'blocked') is not distinct from 'true'::jsonb
+                   or (d.metadata->'pii'->'redacted') is not distinct from 'true'::jsonb
                    or coalesce(jsonb_array_length(case when jsonb_typeof(d.metadata->'pii'->'withheldArtifactUris') = 'array'
                       then d.metadata->'pii'->'withheldArtifactUris' else '[]'::jsonb end), 0) > 0
                    or exists (select 1 from pii_detections pd where pd.document_id = d.id and pd.redacted)

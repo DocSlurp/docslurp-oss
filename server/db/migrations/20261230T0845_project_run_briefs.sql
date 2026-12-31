@@ -2026,7 +2026,7 @@ BEGIN
                  WHERE t.document_id = NEW.payload->>'documentId'
                    AND t.org_id = NEW.org_id
                    AND t.project_id = NEW.payload->>'projectId'
-                   AND new_gen >= t.build_generation
+                   AND (new_gen >= t.build_generation OR t.status IS DISTINCT FROM 'ready')
                    AND NOT (t.status IS NOT DISTINCT FROM 'skipped' AND t.skip_reason IS NOT DISTINCT FROM 'corrected')
                    AND NOT (t.status IS NOT DISTINCT FROM 'partial' AND t.error IS NOT DISTINCT FROM 'pii-withheld')
                    AND d.superseded_at IS NULL
@@ -2179,7 +2179,7 @@ BEGIN
                    WHERE t.document_id = OLD.payload->>'documentId'
                      AND t.org_id = OLD.org_id
                      AND t.project_id = OLD.payload->>'projectId'
-                     AND new_gen >= t.build_generation
+                     AND (new_gen >= t.build_generation OR t.status IS DISTINCT FROM 'ready')
                      AND NOT (t.status IS NOT DISTINCT FROM 'skipped' AND t.skip_reason IS NOT DISTINCT FROM 'corrected')
                      AND NOT (t.status IS NOT DISTINCT FROM 'partial' AND t.error IS NOT DISTINCT FROM 'pii-withheld')
                      AND d.superseded_at IS NULL
@@ -2569,6 +2569,7 @@ BEGIN
          WHERE n.canonical_id IS NOT NULL
             OR n.reindex_of IS NOT NULL
             OR n.superseded_at IS NOT NULL
+            OR n.archived_at IS NOT NULL
             OR n.purged_at IS NOT NULL
             OR n.status IN ('completed', 'pii_blocked')
        ) THEN
@@ -3391,14 +3392,17 @@ BEGIN
     END IF;
   END IF;
 
-  -- Guard worker mutations of `documents.metadata->'pii'` on already-`completed` documents
-  -- (closes in-place `metadata.pii.blocked` / `metadata.pii.redacted` poisoning without status change).
-  -- Exits in O(1) when no `completed` row changed `metadata->'pii'`.
+  -- Guard worker mutations of `documents.metadata->'pii'` on completed documents and transitions into
+  -- `completed` (closes 2E-5, 2M-1, 2M-2, 3E-2, 3F-5, and non-boolean `blocked`/`redacted` strings).
+  -- Exits immediately in O(N) when no `new_rows` completed row carries `metadata->'pii'`.
   IF pg_trigger_depth() <= 1
      AND EXISTS (
-       SELECT o.id, (o.metadata->'pii') FROM old_rows o WHERE o.status = 'completed'
+       SELECT 1 FROM new_rows n WHERE n.status = 'completed' AND (n.metadata ? 'pii')
+     )
+     AND EXISTS (
+       SELECT o.id, o.status, (o.metadata->'pii') FROM old_rows o
        EXCEPT
-       SELECT n.id, (n.metadata->'pii') FROM new_rows n WHERE n.status = 'completed'
+       SELECT n.id, n.status, (n.metadata->'pii') FROM new_rows n
      ) THEN
     IF is_table_owner IS NULL THEN
       SELECT current_user = r.rolname
@@ -3419,14 +3423,48 @@ BEGIN
           WHERE r.id = o.run_id
           LIMIT 1
         ) own_run ON true
-        WHERE o.status = 'completed'
-          AND n.status = 'completed'
-          AND (o.metadata->'pii') IS DISTINCT FROM (n.metadata->'pii')
+        LEFT JOIN LATERAL (
+          SELECT 1 AS ok
+          FROM public.document_run_stage_states s
+          WHERE s.document_id = o.id
+            AND s.run_id = o.run_id
+            AND s.stage_name = 'pii-detect'
+            AND s.status = 'processing'
+          LIMIT 1
+        ) active_scan ON o.indexing_mode = 'full' AND o.status = 'completed'
+        WHERE n.status = 'completed'
+          AND (n.metadata ? 'pii')
+          AND (o.status IS DISTINCT FROM 'completed' OR (o.metadata->'pii') IS DISTINCT FROM (n.metadata->'pii'))
           AND (
-            (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
-            OR own_run.id IS NULL
-            OR (own_run.pipeline->'piiPolicy'->'enabled') IS DISTINCT FROM 'true'::jsonb
-            OR (o.indexing_mode = 'full' AND own_run.status NOT IN ('queued', 'processing'))
+            jsonb_typeof(n.metadata->'pii') <> 'object'
+            OR (
+              (n.metadata->'pii' ? 'blocked')
+              AND (
+                jsonb_typeof(n.metadata->'pii'->'blocked') <> 'boolean'
+                OR (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
+              )
+            )
+            OR (
+              (n.metadata->'pii' ? 'redacted')
+              AND jsonb_typeof(n.metadata->'pii'->'redacted') <> 'boolean'
+            )
+            OR (
+              (o.metadata->'pii') IS DISTINCT FROM (n.metadata->'pii')
+              AND (
+                own_run.id IS NULL
+                OR (own_run.pipeline->'piiPolicy'->'enabled') IS DISTINCT FROM 'true'::jsonb
+                OR (
+                  o.indexing_mode = 'full'
+                  AND NOT (
+                    own_run.status IN ('queued', 'processing')
+                    AND (
+                      o.status IS DISTINCT FROM 'completed'
+                      OR active_scan.ok IS NOT NULL
+                    )
+                  )
+                )
+              )
+            )
           )
       ) > 0 THEN
         RAISE EXCEPTION 'worker role cannot mutate metadata.pii on completed documents outside an enabled PII policy'
@@ -3435,17 +3473,60 @@ BEGIN
     END IF;
   END IF;
 
-  -- Fast O(N) exit via HashSetOp Except when no source/parse/ownership/link/version/superseded/archived column changed.
+  -- Guard `documents.archived_at` BEFORE the main column-diff fast exit so archive-only updates
+  -- (`archiveDocument`) exit in O(N) without touching `projects` or source-key checks.
+  IF pg_trigger_depth() <= 1
+     AND (
+       EXISTS (
+         SELECT o.id FROM old_rows o WHERE o.archived_at IS NOT NULL
+         INTERSECT
+         SELECT n.id FROM new_rows n WHERE n.archived_at IS NULL
+       )
+       OR EXISTS (
+         SELECT o.id FROM old_rows o WHERE o.archived_at IS NULL AND o.superseded_at IS NULL
+         INTERSECT
+         SELECT n.id FROM new_rows n WHERE n.archived_at IS NOT NULL
+       )
+     ) THEN
+    IF is_table_owner IS NULL THEN
+      SELECT current_user = r.rolname
+        INTO is_table_owner
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+      WHERE c.oid = 'public.documents'::regclass;
+    END IF;
+    IF NOT coalesce(is_table_owner, false) THEN
+      IF EXISTS (
+        SELECT o.id FROM old_rows o WHERE o.archived_at IS NOT NULL
+        INTERSECT
+        SELECT n.id FROM new_rows n WHERE n.archived_at IS NULL
+      ) THEN
+        RAISE EXCEPTION 'runtime role cannot clear documents.archived_at once set'
+          USING ERRCODE = '55000';
+      END IF;
+      IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+         AND EXISTS (
+           SELECT o.id FROM old_rows o WHERE o.archived_at IS NULL AND o.superseded_at IS NULL
+           INTERSECT
+           SELECT n.id FROM new_rows n WHERE n.archived_at IS NOT NULL
+         ) THEN
+        RAISE EXCEPTION 'worker role cannot set documents.archived_at on non-superseded documents'
+          USING ERRCODE = '55000';
+      END IF;
+    END IF;
+  END IF;
+
+  -- Fast O(N) exit via HashSetOp Except when no source/parse/ownership/link/version/superseded column changed.
   IF NOT EXISTS (
     SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key,
-           n.canonical_id, n.indexing_mode, n.created_at, n.superseded_at, n.archived_at, n.purged_at,
+           n.canonical_id, n.indexing_mode, n.created_at, n.superseded_at, n.purged_at,
            n.source_materialization_blocked, n.run_id,
            n.reused_from_document_id, n.deduped_from_document_id, n.previous_version_id,
            n.superseded_by_document_id, n.reindex_of
     FROM new_rows n
     EXCEPT
     SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key,
-           o.canonical_id, o.indexing_mode, o.created_at, o.superseded_at, o.archived_at, o.purged_at,
+           o.canonical_id, o.indexing_mode, o.created_at, o.superseded_at, o.purged_at,
            o.source_materialization_blocked, o.run_id,
            o.reused_from_document_id, o.deduped_from_document_id, o.previous_version_id,
            o.superseded_by_document_id, o.reindex_of
@@ -3462,19 +3543,19 @@ BEGIN
     WHERE c.oid = 'public.documents'::regclass;
   END IF;
 
-  -- Allow the table owner's test-harness reset of `source_materialization_blocked` when no key/run/purged_at/archived_at/owner changed,
+  -- Allow the table owner's test-harness reset of `source_materialization_blocked` when no key/run/purged_at/owner changed,
   -- while enforcing the full fence against every runtime role (`docslurp_app`, `docslurp_worker`) and
   -- against any key, purged_at, or run reassignment even by the owner.
   IF coalesce(is_table_owner, false)
      AND NOT EXISTS (
        SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key,
-              n.canonical_id, n.indexing_mode, n.created_at, n.superseded_at, n.archived_at, n.purged_at, n.run_id,
+              n.canonical_id, n.indexing_mode, n.created_at, n.superseded_at, n.purged_at, n.run_id,
               n.reused_from_document_id, n.deduped_from_document_id, n.previous_version_id,
               n.superseded_by_document_id, n.reindex_of
        FROM new_rows n
        EXCEPT
        SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key,
-              o.canonical_id, o.indexing_mode, o.created_at, o.superseded_at, o.archived_at, o.purged_at, o.run_id,
+              o.canonical_id, o.indexing_mode, o.created_at, o.superseded_at, o.purged_at, o.run_id,
               o.reused_from_document_id, o.deduped_from_document_id, o.previous_version_id,
               o.superseded_by_document_id, o.reindex_of
        FROM old_rows o
@@ -3610,26 +3691,6 @@ BEGIN
         USING ERRCODE = '55000';
     END IF;
 
-    -- Forbid non-owners from clearing `archived_at` once set, and forbid worker roles from stamping
-    -- `archived_at` on non-superseded documents (only `archiveDocument` in superseded-purge sets it).
-    IF EXISTS (
-      SELECT o.id FROM old_rows o WHERE o.archived_at IS NOT NULL
-      INTERSECT
-      SELECT n.id FROM new_rows n WHERE n.archived_at IS NULL
-    ) THEN
-      RAISE EXCEPTION 'runtime role cannot clear documents.archived_at once set'
-        USING ERRCODE = '55000';
-    END IF;
-    IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
-       AND EXISTS (
-         SELECT o.id FROM old_rows o WHERE o.archived_at IS NULL AND o.superseded_at IS NULL
-         INTERSECT
-         SELECT n.id FROM new_rows n WHERE n.archived_at IS NOT NULL
-       ) THEN
-      RAISE EXCEPTION 'worker role cannot set documents.archived_at on non-superseded documents'
-        USING ERRCODE = '55000';
-    END IF;
-
     -- Worker roles cannot mutate documents.canonical_id except clearing it to NULL while retiring an
     -- existing non-full partial-backfill temporary document (`adoptBackfillDocuments`).
     -- Shares run validation with the supersession check above and uses `LATERAL ... LIMIT 1` on
@@ -3685,40 +3746,68 @@ BEGIN
     END IF;
 
     -- Worker roles cannot link updated documents to cross-org documents via reuse/dedup/version columns.
-    -- Validate only columns that actually changed (or all five if org_id/project_id changed) so an
-    -- unchanged historical `reindex_of` pointer to a deleted predecessor never blocks unrelated updates.
-    -- Uses scalar `count(*) > 0` so PostgreSQL plans a Merge/Hash Join on the unindexed transition
-    -- tables (`new_rows`/`old_rows`) instead of a quadratic Nested Loop under `EXISTS`.
+    -- Short-circuit via HashSetOp Except before probing `projects`/`documents` so updates that do not
+    -- change any reference column (such as `source_materialization_blocked` or `purged_at`) perform
+    -- zero `projects` scans; changed non-null links use indexed `LATERAL ... LIMIT 1` PK lookups.
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
-       AND (
-         SELECT count(*)
+       AND EXISTS (
+         SELECT o.id, o.org_id, o.project_id,
+                o.reused_from_document_id, o.deduped_from_document_id,
+                o.previous_version_id, o.superseded_by_document_id, o.reindex_of
+         FROM old_rows o
+         EXCEPT
+         SELECT n.id, n.org_id, n.project_id,
+                n.reused_from_document_id, n.deduped_from_document_id,
+                n.previous_version_id, n.superseded_by_document_id, n.reindex_of
          FROM new_rows n
-         JOIN old_rows o ON o.id = n.id
-         LEFT JOIN public.projects p ON p.id = n.project_id
-         CROSS JOIN LATERAL (
-           VALUES
-             (n.reused_from_document_id, o.reused_from_document_id),
-             (n.deduped_from_document_id, o.deduped_from_document_id),
-             (n.previous_version_id, o.previous_version_id),
-             (n.superseded_by_document_id, o.superseded_by_document_id),
-             (n.reindex_of, o.reindex_of)
-         ) AS ref(new_target_id, old_target_id)
-         LEFT JOIN public.documents td ON td.id = ref.new_target_id
-         LEFT JOIN public.projects tp ON tp.id = td.project_id
-         WHERE ref.new_target_id IS NOT NULL
-           AND (
-             ref.new_target_id IS DISTINCT FROM ref.old_target_id
-             OR n.org_id IS DISTINCT FROM o.org_id
-             OR n.project_id IS DISTINCT FROM o.project_id
-           )
-           AND (
-             td.id IS NULL
-             OR coalesce(n.org_id, p.org_id) IS NULL
-             OR coalesce(td.org_id, tp.org_id) IS DISTINCT FROM coalesce(n.org_id, p.org_id)
-           )
-       ) > 0 THEN
-      RAISE EXCEPTION 'worker role cannot link documents to cross-organization documents'
-        USING ERRCODE = '55000';
+       ) THEN
+      IF (
+        WITH changed_links AS MATERIALIZED (
+          SELECT n.org_id, n.project_id, ref.new_target_id
+          FROM new_rows n
+          JOIN old_rows o ON o.id = n.id
+          CROSS JOIN LATERAL (
+            VALUES
+              (n.reused_from_document_id, o.reused_from_document_id),
+              (n.deduped_from_document_id, o.deduped_from_document_id),
+              (n.previous_version_id, o.previous_version_id),
+              (n.superseded_by_document_id, o.superseded_by_document_id),
+              (n.reindex_of, o.reindex_of)
+          ) AS ref(new_target_id, old_target_id)
+          WHERE ref.new_target_id IS NOT NULL
+            AND (
+              ref.new_target_id IS DISTINCT FROM ref.old_target_id
+              OR n.org_id IS DISTINCT FROM o.org_id
+              OR n.project_id IS DISTINCT FROM o.project_id
+            )
+        )
+        SELECT count(*)
+        FROM changed_links cl
+        LEFT JOIN LATERAL (
+          SELECT p.org_id
+          FROM public.projects p
+          WHERE p.id = cl.project_id
+          LIMIT 1
+        ) p ON cl.org_id IS NULL
+        LEFT JOIN LATERAL (
+          SELECT td.id, td.org_id, td.project_id
+          FROM public.documents td
+          WHERE td.id = cl.new_target_id
+          LIMIT 1
+        ) td ON true
+        LEFT JOIN LATERAL (
+          SELECT tp.org_id
+          FROM public.projects tp
+          WHERE tp.id = td.project_id
+          LIMIT 1
+        ) tp ON td.id IS NOT NULL AND td.org_id IS NULL
+        WHERE td.id IS NULL
+           OR coalesce(cl.org_id, p.org_id) IS NULL
+           OR coalesce(td.org_id, tp.org_id) IS DISTINCT FROM coalesce(cl.org_id, p.org_id)
+      ) > 0 THEN
+        RAISE EXCEPTION 'worker role cannot link documents to cross-organization documents'
+          USING ERRCODE = '55000';
+      END IF;
     END IF;
 
     -- Worker roles cannot point updated source_key / parse_source_key at reserved or cross-org namespaces,
@@ -6008,6 +6097,16 @@ BEGIN
   END IF;
 
   IF TG_OP = 'INSERT' THEN
+    IF NOT EXISTS (
+      SELECT 1
+      FROM public.documents d
+      WHERE d.id = NEW.document_id
+        AND d.org_id = NEW.org_id
+        AND d.project_id = NEW.project_id
+    ) THEN
+      RAISE EXCEPTION 'worker role document_summary_trees insert must match owning document org_id and project_id'
+        USING ERRCODE = '55000';
+    END IF;
     IF coalesce(NEW.build_generation, -1) NOT IN (0, 1) THEN
       RAISE EXCEPTION 'worker role cannot insert document_summary_trees with arbitrary build_generation'
         USING ERRCODE = '55000';
@@ -6023,15 +6122,28 @@ BEGIN
         LEFT JOIN public.project_runs r ON r.id = d.run_id
         WHERE d.id = NEW.document_id
           AND (
-            (r.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+            d.status IS NOT DISTINCT FROM 'pii_blocked'
             OR (d.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
             OR (d.metadata->'pii'->'redacted') IS NOT DISTINCT FROM 'true'::jsonb
             OR coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(d.metadata->'pii'->'withheldArtifactUris') = 'array' THEN d.metadata->'pii'->'withheldArtifactUris' ELSE '[]'::jsonb END), 0) > 0
             OR EXISTS (SELECT 1 FROM public.pii_detections pd WHERE pd.document_id = d.id AND pd.redacted)
+            OR (
+              r.id IS NOT NULL
+              AND r.status IN ('queued', 'processing')
+              AND (r.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+              AND EXISTS (
+                SELECT 1
+                FROM public.document_run_stage_states s
+                WHERE s.run_id = r.id
+                  AND s.document_id = d.id
+                  AND s.stage_name = 'pii-detect'
+                  AND s.status = 'processing'
+              )
+            )
           )
       ) INTO pii_withdrawal_allowed;
       IF NOT coalesce(pii_withdrawal_allowed, false) THEN
-        RAISE EXCEPTION 'worker role cannot stamp document_summary_trees.error = pii-withheld without an enabled PII policy or PII withholding'
+        RAISE EXCEPTION 'worker role cannot stamp document_summary_trees.error = pii-withheld without an active PII scan or PII withholding'
           USING ERRCODE = '55000';
       END IF;
     END IF;
@@ -6069,21 +6181,61 @@ BEGIN
         LEFT JOIN public.project_runs r ON r.id = d.run_id
         WHERE d.id = OLD.document_id
           AND (
-            (r.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+            d.status IS NOT DISTINCT FROM 'pii_blocked'
             OR (d.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
             OR (d.metadata->'pii'->'redacted') IS NOT DISTINCT FROM 'true'::jsonb
             OR coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(d.metadata->'pii'->'withheldArtifactUris') = 'array' THEN d.metadata->'pii'->'withheldArtifactUris' ELSE '[]'::jsonb END), 0) > 0
             OR EXISTS (SELECT 1 FROM public.pii_detections pd WHERE pd.document_id = d.id AND pd.redacted)
+            OR (
+              r.id IS NOT NULL
+              AND r.status IN ('queued', 'processing')
+              AND (r.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+              AND EXISTS (
+                SELECT 1
+                FROM public.document_run_stage_states s
+                WHERE s.run_id = r.id
+                  AND s.document_id = d.id
+                  AND s.stage_name = 'pii-detect'
+                  AND s.status = 'processing'
+              )
+            )
           )
       ) INTO pii_withdrawal_allowed;
       IF NOT coalesce(pii_withdrawal_allowed, false) THEN
-        RAISE EXCEPTION 'worker role cannot stamp document_summary_trees.error = pii-withheld without an enabled PII policy or PII withholding'
+        RAISE EXCEPTION 'worker role cannot stamp document_summary_trees.error = pii-withheld without an active PII scan or PII withholding'
           USING ERRCODE = '55000';
       END IF;
     END IF;
     IF OLD.status IS NOT DISTINCT FROM 'ready' AND NEW.status IS DISTINCT FROM 'ready' THEN
       IF NOT (
-        (NEW.status IS NOT DISTINCT FROM 'building' AND NEW.build_owner IS NOT NULL AND NEW.build_generation = OLD.build_generation + 1)
+        (
+          NEW.status IS NOT DISTINCT FROM 'building'
+          AND NEW.build_owner IS NOT NULL
+          AND NEW.build_generation = OLD.build_generation + 1
+          AND (
+            EXISTS (
+              SELECT 1
+              FROM public.project_runs pr
+              WHERE pr.id = NEW.run_id
+                AND pr.org_id = OLD.org_id
+                AND pr.project_id = OLD.project_id
+                AND pr.status IN ('queued', 'processing')
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM public.summary_tree_jobs j
+              WHERE j.project_id = OLD.project_id
+                AND j.org_id = OLD.org_id
+                AND j.status IN ('queued', 'running', 'blocked')
+                AND j.status IN ('queued', 'running')
+            )
+          )
+        )
+        OR (
+          NEW.status IS NOT DISTINCT FROM 'partial'
+          AND NEW.build_generation = OLD.build_generation
+          AND coalesce(NEW.error, '') IN ('leaf-vectors-unusable', 'embedding-space-mismatch', 'node-cap')
+        )
         OR (NEW.status IS NOT DISTINCT FROM 'partial' AND NEW.error IS NOT DISTINCT FROM 'pii-withheld')
         OR (
           NEW.status IS NOT DISTINCT FROM 'partial'
@@ -6155,6 +6307,244 @@ BEGIN
       BEFORE INSERT OR UPDATE OR DELETE ON public.document_summary_trees
       FOR EACH ROW
       EXECUTE FUNCTION public.enforce_document_summary_trees_worker_guard();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
+-- Protect `document_summary_tree_nodes` from direct worker DELETE on live, non-expired `ready` trees.
+CREATE OR REPLACE FUNCTION public.enforce_summary_tree_nodes_worker_delete_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF pg_trigger_depth() > 1 THEN
+    RETURN OLD;
+  END IF;
+
+  SELECT current_user = r.rolname
+    INTO is_table_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+  WHERE c.oid = 'public.document_summary_tree_nodes'::regclass;
+
+  IF coalesce(is_table_owner, false)
+     OR has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+    RETURN OLD;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM public.document_summary_trees t
+    JOIN public.documents d ON d.id = t.document_id
+    LEFT JOIN public.project_runs r ON r.id = d.run_id
+    LEFT JOIN public.projects p ON p.id = coalesce(r.project_id, d.project_id)
+    WHERE t.document_id = OLD.document_id
+      AND t.status IS NOT DISTINCT FROM 'ready'
+      AND d.superseded_at IS NULL
+      AND d.purged_at IS NULL
+      AND d.archived_at IS NULL
+      AND NOT (
+        r.id IS NOT NULL
+        AND r.status IN ('completed', 'failed', 'cancelled')
+        AND p.artifact_retention_days IS NOT NULL
+        AND r.created_at < now() - make_interval(days => p.artifact_retention_days)
+      )
+  ) THEN
+    RAISE EXCEPTION 'worker role cannot directly delete document_summary_tree_nodes of a live ready tree'
+      USING ERRCODE = '55000';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_trigger
+    WHERE tgname = 'trg_enforce_summary_tree_nodes_worker_delete_guard'
+      AND tgrelid = 'public.document_summary_tree_nodes'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER trg_enforce_summary_tree_nodes_worker_delete_guard
+      BEFORE DELETE ON public.document_summary_tree_nodes
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_summary_tree_nodes_worker_delete_guard();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
+-- Protect `summary_tree_jobs` from direct worker INSERT or terminal-status revival (API enqueues jobs;
+-- worker only claims and advances active/queued/blocked/running jobs).
+CREATE OR REPLACE FUNCTION public.enforce_summary_tree_jobs_worker_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF pg_trigger_depth() > 1 THEN
+    RETURN NEW;
+  END IF;
+
+  SELECT current_user = r.rolname
+    INTO is_table_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+  WHERE c.oid = 'public.summary_tree_jobs'::regclass;
+
+  IF coalesce(is_table_owner, false)
+     OR has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' THEN
+    RAISE EXCEPTION 'worker role cannot directly insert summary_tree_jobs'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF coalesce(OLD.status, '') NOT IN ('queued', 'running', 'blocked')
+     AND NEW.status IS DISTINCT FROM OLD.status THEN
+    RAISE EXCEPTION 'worker role cannot revive terminal summary_tree_jobs'
+      USING ERRCODE = '55000';
+  END IF;
+
+  RETURN NEW;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_trigger
+    WHERE tgname = 'trg_enforce_summary_tree_jobs_worker_guard'
+      AND tgrelid = 'public.summary_tree_jobs'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER trg_enforce_summary_tree_jobs_worker_guard
+      BEFORE INSERT OR UPDATE ON public.summary_tree_jobs
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_summary_tree_jobs_worker_guard();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
+-- Protect `pii_detections` from forged worker inserts/updates/deletes outside an active `pii-detect`
+-- stage on an active PII-enabled run (or retired/expired document cleanup).
+CREATE OR REPLACE FUNCTION public.enforce_pii_detections_worker_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF pg_trigger_depth() > 1 THEN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+
+  SELECT current_user = r.rolname
+    INTO is_table_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+  WHERE c.oid = 'public.pii_detections'::regclass;
+
+  IF coalesce(is_table_owner, false)
+     OR has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.document_id IS DISTINCT FROM OLD.document_id
+       OR NEW.run_id IS DISTINCT FROM OLD.run_id THEN
+      RAISE EXCEPTION 'worker role cannot reassign pii_detections.document_id or run_id'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+
+  IF TG_OP IN ('INSERT', 'UPDATE') THEN
+    IF NEW.document_id IS NULL OR NEW.run_id IS NULL OR NOT EXISTS (
+      SELECT 1
+      FROM public.project_runs pr
+      JOIN public.documents d
+        ON d.id = NEW.document_id
+       AND d.run_id = pr.id
+      JOIN public.document_run_stage_states s
+        ON s.run_id = pr.id
+       AND s.document_id = d.id
+       AND s.stage_name = 'pii-detect'
+       AND s.status = 'processing'
+      WHERE pr.id = NEW.run_id
+        AND pr.status IN ('queued', 'processing')
+        AND (pr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+    ) THEN
+      RAISE EXCEPTION 'worker role can only write pii_detections during an active pii-detect stage on an active PII-enabled run'
+        USING ERRCODE = '55000';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  -- TG_OP = 'DELETE' (direct worker delete, pg_trigger_depth() <= 1):
+  IF NOT (
+    EXISTS (
+      SELECT 1
+      FROM public.project_runs pr
+      JOIN public.documents d
+        ON d.id = OLD.document_id
+       AND d.run_id = pr.id
+      JOIN public.document_run_stage_states s
+        ON s.run_id = pr.id
+       AND s.document_id = d.id
+       AND s.stage_name = 'pii-detect'
+       AND s.status = 'processing'
+      WHERE pr.id = OLD.run_id
+        AND pr.status IN ('queued', 'processing')
+        AND (pr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+    )
+    OR NOT EXISTS (
+      SELECT 1
+      FROM public.documents d
+      LEFT JOIN public.project_runs r ON r.id = d.run_id
+      LEFT JOIN public.projects p ON p.id = coalesce(r.project_id, d.project_id)
+      WHERE d.id = OLD.document_id
+        AND d.superseded_at IS NULL
+        AND d.purged_at IS NULL
+        AND d.archived_at IS NULL
+        AND NOT (
+          r.id IS NOT NULL
+          AND r.status IN ('completed', 'failed', 'cancelled')
+          AND p.artifact_retention_days IS NOT NULL
+          AND r.created_at < now() - make_interval(days => p.artifact_retention_days)
+        )
+    )
+  ) THEN
+    RAISE EXCEPTION 'worker role cannot directly delete pii_detections outside an active pii-detect stage or retired/expired cleanup'
+      USING ERRCODE = '55000';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_trigger
+    WHERE tgname = 'trg_enforce_pii_detections_worker_guard'
+      AND tgrelid = 'public.pii_detections'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER trg_enforce_pii_detections_worker_guard
+      BEFORE INSERT OR UPDATE OR DELETE ON public.pii_detections
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_pii_detections_worker_guard();
   END IF;
 END;
 $$;
