@@ -193,3 +193,15 @@ the release after that refuses the deprecated names with a `400` naming the repl
 - Origin defaults and the explicit-charts rule come from today's chart export variables
   (`DOCSLURP_CHART_EXPORT_APP_DEFAULT`, `_API_DEFAULT`, `_FREE_EXPLICIT`, `_INLINE`) until they move to the operator
   config file; `DOCSLURP_CHART_EXPORT=off` / `free` act as the `charts` / `charts-ai` switches.
+- **Legible page renders.** A hosted page transcription reads a PDF page rendered at 150 dpi. Two kinds of page are
+  rendered larger first, because a reader cannot resolve their text at that size (`worker/src/lib/legible-render.ts`):
+  - a page whose text layer, visible or hidden, is dense enough that its lines would render under about 20 px tall
+    (roughly 8 pt type filling the page) is rendered until they reach about 24 px;
+  - a small-format scan with no text layer (its default render under 1,400 px) is rendered at the scan's own pixels.
+
+  The evidence is the page's size, its text-layer character count and its scan's pixel size, all from the page facts
+  measured in the parser VM before the read. A target never exceeds a 2,048 px long edge, the reader's own edge or a
+  scan's native pixels (a low-resolution scan is never upsampled), and a change under ten percent is dropped, so
+  ordinary pages keep the same render and cache key. At most `DOCSLURP_LEGIBLE_RENDER_MAX_PAGES` pages of one document
+  (default 2000) are rendered larger; `DOCSLURP_LEGIBLE_RENDER=off` turns the policy off. A larger render costs more
+  render time and image tokens on the pages it applies to. Page counts and prices do not depend on it.
