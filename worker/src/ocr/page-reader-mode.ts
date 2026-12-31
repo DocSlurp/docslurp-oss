@@ -100,13 +100,28 @@ export function autoScanReadSetAside(text: string, tables = autoScanPageReaderTa
   return null;
 }
 
+/**
+ * `DOCSLURP_AUTO_READER_COST_CAPPED_RUNS`: whether the Auto readers (scan pages, uploaded images and queued equations)
+ * serve a run that carries a cost cap (`maxCostCents`). `on` (the default, also when unset): they do. Each page they read
+ * bills the same flat page charge the recogniser's read of it bills, once per run and page, and the reader sends no more
+ * pages than the cap's remaining spend pays for (page-reader.ts), so the cap bounds the run exactly as without them.
+ * `off`: a capped run keeps the recogniser alone, as before this setting existed. Throws on anything else.
+ */
+export function autoReaderServesCostCappedRuns(env: NodeJS.ProcessEnv = process.env): boolean {
+  const value = env.DOCSLURP_AUTO_READER_COST_CAPPED_RUNS?.trim().toLowerCase();
+  if (!value || value === "on") return true;
+  if (value !== "off") throw new Error("DOCSLURP_AUTO_READER_COST_CAPPED_RUNS must be on or off");
+  return false;
+}
+
 export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string | null | undefined, env: NodeJS.ProcessEnv = process.env, kind: "pdf" | "image" = "pdf"): boolean {
   if (!autoScanPageReaderEnabled(env, kind)) return false;
   const orgs = autoScanPageReaderOrgIds(env);
   if (orgs && !(orgId && orgs.has(orgId.toLowerCase()))) return false;
   return ocrPageReaderMode(env) === "all"
     && pipeline.quality === "auto" && effectiveLadder(pipeline).maxRung === "ocr"
-    && privacyModeAllowsHosted(pipeline.privacyMode ?? "standard") && !(Number(pipeline.maxCostCents) > 0);
+    && privacyModeAllowsHosted(pipeline.privacyMode ?? "standard")
+    && (!(Number(pipeline.maxCostCents) > 0) || autoReaderServesCostCappedRuns(env));
 }
 /** Most pages one document may send to the reader unless `DOCSLURP_OCR_PAGE_READER_MAX_PAGES` says otherwise. */
 export const DEFAULT_OCR_PAGE_READER_MAX_PAGES = 2000;

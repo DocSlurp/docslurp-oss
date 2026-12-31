@@ -9,6 +9,7 @@ import { OcrRefusedError } from "./mode.js";
 import { autoScanPageImageReaderProvider } from "../extractors/plugins.js";
 import type { DopplerPageFactsDocument } from "../lib/doppler-page-facts.js";
 import { inkCheckVerdict } from "../lib/page-image-evidence.js";
+import { latexMathSpans } from "../lib/scan-equation-layout.js";
 import { autoScanReadSetAside } from "./page-reader-mode.js";
 import { trustedTempDownloadPattern } from "../lib/temp-file-names.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
@@ -140,6 +141,12 @@ export async function readAutoPdfScanBatch(args: {
   if (result.pages.length) {
     const { texts } = await sanitizeVisionPageTables(result.pages.map((page) => page.text), runner, { documentId: document.id, signal });
     result.pages.forEach((page, i) => { page.text = texts[i]!; });
+    // Reader pages delivered with LaTeX formulas, counted apart from the queued equation read's (vision-extract).
+    const latexPages = result.pages.filter((page) => page.reader.startsWith("page-reader:") && latexMathSpans(page.text) > 0).length;
+    if (latexPages) {
+      recordPageEscalation("ocr-page-reader", "latex", latexPages);
+      console.log(`[auto-math] scan-reader run=${runId} document=${document.id} read=${result.pages.length} latexPages=${latexPages}`);
+    }
   }
   return result;
 

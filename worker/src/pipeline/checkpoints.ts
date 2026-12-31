@@ -130,6 +130,20 @@ export function isCostCapExceeded(state: WorkflowState): boolean {
   return runSpentCents(state) >= cap;
 }
 
+/**
+ * Whole pages a cost-capped run can still pay for at `perPageCents` each: the cap less the spend so far, floored.
+ * Infinity without a cap (or for a page that bills nothing); 0 once the cap is reached. A reader that bills the flat
+ * page charge sends no more pages than this, so its batch can never carry the run past its cap.
+ */
+export function costCapPagesRemaining(state: WorkflowState, perPageCents: number): number {
+  const cap = state.run.pipeline.maxCostCents;
+  if (cap === null || cap === undefined || cap <= 0) return Number.POSITIVE_INFINITY;
+  const left = cap - runSpentCents(state);
+  if (!(left > 0)) return 0;
+  if (!(perPageCents > 0)) return Number.POSITIVE_INFINITY;
+  return Math.floor(left / perPageCents + 1e-9);
+}
+
 export interface RunDocumentStageOptions {
   retryStrategies?: string[];
   /** Run even over a completed checkpoint (quarantine of a document with no parse decision from this build). */

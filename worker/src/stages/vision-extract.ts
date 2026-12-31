@@ -106,8 +106,9 @@ import {
 } from "../lib/canonical-reconciliation.js";
 import { loadActiveRoutePlan } from "../routing/active-plan.js";
 import { queuedMathReader, rasterMathReader, recoveredFormulas } from "./ocr-raster-math.js";
+import { latexMathSpans } from "../lib/scan-equation-layout.js";
 import { autoScanReaderAllows, OCR_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
-import { OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
+import { OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL, SCAN_EQUATION_LAYOUT_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
   defaultVisionRequestWeightCents,
@@ -2069,6 +2070,18 @@ export class VisionExtractStage implements Stage {
         needed = true;
       }
     }
+    // Detection and dispatch are counted apart (and whether a reader was eligible at all), so a run shows where
+    // equations were lost: never detected, detected but not sent, or sent and not kept (readRasterMath counts those).
+    const autoMath = routingV2 && routing && pdf && effectiveLadder(state.run.pipeline).maxRung === "ocr"
+      ? autoMathDetection(routing.pages, pageCount, rasterMath, Boolean(rasterMathReader(state)))
+      : null;
+    if (autoMath && autoMath.detected > 0) {
+      recordPageEscalation("ocr-raster-math", "detected", autoMath.detected);
+      recordPageEscalation("ocr-raster-math", "dispatched", autoMath.dispatched);
+      console.log(`[auto-math] detect run=${state.run.id} document=${document.id} pages=${pageCount} detected=${autoMath.detected} ` +
+        `strips=${autoMath.strips} equations=${autoMath.equations} scanLayout=${autoMath.scanLayout} ` +
+        `dispatched=${autoMath.dispatched} notDispatched=${autoMath.detected - autoMath.dispatched} reader=${autoMath.reader}`);
+    }
     if (needed && regions.size) selectedPages.push(...[...regions.keys()].filter((page) => !selectedPages.includes(page)));
 
     if (!needed) {
@@ -2095,6 +2108,7 @@ export class VisionExtractStage implements Stage {
         ...(tablePageReads.length ? { tablePageReads: countSelected(tablePageReads, selectedPages) } : {}),
         ...(ocrLayerPageReads.length ? { ocrLayerPageReads: countSelected(ocrLayerPageReads, selectedPages) } : {}),
         ...(mathPageReads.length ? { mathPageReads: countSelected(mathPageReads, selectedPages) } : {}),
+        ...(autoMath && autoMath.detected > 0 ? { autoMath } : {}),
       },
     });
 
@@ -3233,30 +3247,49 @@ export class VisionExtractStage implements Stage {
   ): Promise<VisionPageOutput[]> {
     // A reader can become unavailable between selection and dispatch. Every selected page has an outcome.
     for (const pageNumber of pages) skips.set(pageNumber, { pageNumber, outcome: "failed", fallbackText: true });
+    // Dispatch, admission, acceptance and the formulas kept are logged apart, whatever way the read ends.
+    const counts = { admitted: 0, accepted: 0, rejected: 0, formulas: 0, stop: "" };
+    const report = () => {
+      const failed = Math.max(0, counts.admitted - counts.accepted - counts.rejected);
+      recordPageEscalation("ocr-raster-math", "accepted", counts.accepted);
+      recordPageEscalation("ocr-raster-math", "rejected", counts.rejected);
+      recordPageEscalation("ocr-raster-math", "failed", failed);
+      recordPageEscalation("ocr-raster-math", "not-admitted", pages.length - counts.admitted);
+      console.log(`[auto-math] read run=${state.run.id} document=${document.id} dispatched=${pages.length} admitted=${counts.admitted} ` +
+        `accepted=${counts.accepted} rejected=${counts.rejected} failed=${failed} formulas=${counts.formulas}` +
+        (counts.stop ? ` stop=${counts.stop}` : ""));
+    };
     const provider = rasterMathReader(state);
-    if (!provider || document.mimeType !== "application/pdf") return [];
+    if (!provider || document.mimeType !== "application/pdf") { counts.stop = "no-reader"; report(); return []; }
     const native = await this.canonicalPageTexts(state, document);
-    if (!native) return [];
+    if (!native) { counts.stop = "no-page-text"; report(); return []; }
     const gates = new Map<number, VisionCallGate>();
     try {
       const admitted = await this.admitMathReaderPages(state, document, pages.filter(n => native.get(n)?.trim()), gates);
-      if (!admitted.length) return [];
+      counts.admitted = admitted.length;
+      if (!admitted.length) { counts.stop = "not-admitted"; return []; }
       const formulas = new Map<number, { text: string; agreement: number; hasTable: boolean }>();
       const read = await this.readPagesWithPageReader(state, document, provider, admitted, signal, undefined, {
         metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] raster-math", route: "math", requireReady: !queuedMathReader(),
         acceptsText: (text, page) => {
           const math = recoveredFormulas(native.get(page.pageNumber), text);
           if (math) formulas.set(page.pageNumber, math);
-          else skips.set(page.pageNumber, { pageNumber: page.pageNumber, outcome: "rejected", fallbackText: true });
+          else {
+            counts.rejected += 1;
+            skips.set(page.pageNumber, { pageNumber: page.pageNumber, outcome: "rejected", fallbackText: true });
+          }
           return Boolean(math);
         },
       });
       for (const output of read.outputs) skips.delete(output.pageNumber);
       return read.outputs.map((output) => {
         const math = formulas.get(output.pageNumber)!;
+        counts.accepted += 1;
+        counts.formulas += latexMathSpans(math.text);
         return { ...output, rasterMathAgreement: math.agreement, text: math.text };
       });
     } finally {
+      report();
       // No hosted retry. Even a discarded transcription counts toward the durable distinct-page limit.
       for (const gate of gates.values()) await gate.finish();
     }
@@ -4930,6 +4963,29 @@ export function shouldFailOpenVisionError(error: unknown): boolean {
     "incorrect_api_key",
     "billing",
   ].some((needle) => message.includes(needle));
+}
+
+/**
+ * Equation evidence on an OCR-rung document, counted for the run's log and stats: pages carrying each signal (a page
+ * counts once in `detected`), how many of them the queued equation read took, and whether a reader was eligible.
+ */
+export function autoMathDetection(
+  pages: ReadonlyArray<{ pageNumber: number; signals: readonly string[] }>, pageCount: number,
+  dispatched: ReadonlySet<number>, readerEligible: boolean,
+): { detected: number; strips: number; equations: number; scanLayout: number; dispatched: number; reader: "eligible" | "ineligible" } {
+  const counts = { detected: 0, strips: 0, equations: 0, scanLayout: 0, dispatched: 0, reader: readerEligible ? "eligible" as const : "ineligible" as const };
+  for (const page of pages) {
+    if (page.pageNumber > pageCount) continue;
+    const strip = page.signals.includes(RASTER_MATH_SIGNAL);
+    const equation = page.signals.includes(OCR_EQUATION_SIGNAL);
+    if (!strip && !equation) continue;
+    counts.detected += 1;
+    if (strip) counts.strips += 1;
+    if (equation) counts.equations += 1;
+    if (page.signals.includes(SCAN_EQUATION_LAYOUT_SIGNAL)) counts.scanLayout += 1;
+    if (dispatched.has(page.pageNumber)) counts.dispatched += 1;
+  }
+  return counts;
 }
 
 function isSequentialCappedVision(state: WorkflowState): boolean {

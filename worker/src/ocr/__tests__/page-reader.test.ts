@@ -2,7 +2,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BILLABLE_UNIT_METRICS, setPrivateModelEndpointRegistryForTests, UNIT_CHARGE_PROVIDER } from "@docslurp/shared";
+import { BILLABLE_UNIT_METRICS, pageCredits, setPrivateModelEndpointRegistryForTests, UNIT_CHARGE_PROVIDER } from "@docslurp/shared";
+import { costCapPagesRemaining } from "../../pipeline/checkpoints.js";
 
 import {
   autoScanPageImageReaderProvider, createExtractorPluginHost, EXTRACTOR_PLUGIN_API_VERSION, loadedPluginCapabilities, PAGE_READER_NO_COMPUTE_PROPERTY, PAGE_READER_USAGE_PROPERTY, pageReaderUsageOf, registerExtractorPlugin, resetExtractorPluginsForTest,
@@ -621,6 +622,24 @@ describe("readPagesWithProvider", () => {
     expect(summary.skipped).toEqual({ "cost-cap": 1 });
   });
 
+  it("sends a cost-capped run only the pages its remaining spend pays for", async () => {
+    // 100 cents left at the open default's page charge: every page fits, and the read is charged as ever.
+    const roomy = runState({ spentCents: 0, pipeline: { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard", maxCostCents: 100 } });
+    const provider = reader(echo);
+    const all = await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }, { pageNumber: 2 }]), provider, ctx(roomy));
+    expect(all).toMatchObject({ attempted: 2, replaced: 2 });
+    // Room for exactly one more page at that charge: the second page is not sent, and the cap is never passed.
+    const charge = pageCredits("ocr", 1);
+    const tight = runState({ spentCents: 100 - charge * 1.5, pipeline: { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard", maxCostCents: 100 } });
+    const second = reader(echo);
+    const summary = await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }, { pageNumber: 2 }, { pageNumber: 3 }]), second, ctx(tight));
+    expect(summary).toMatchObject({ attempted: 1, skipped: { "cost-cap": 2 } });
+    expect((second.read.mock.calls[0]![0] as PageImageReadJob).pages).toHaveLength(1);
+    expect(costCapPagesRemaining(tight, charge)).toBe(0);
+    expect(costCapPagesRemaining(runState({ pipeline: { quality: "auto" } }), charge)).toBe(Number.POSITIVE_INFINITY);
+    expect(costCapPagesRemaining(roomy, 0)).toBe(Number.POSITIVE_INFINITY);
+  });
+
   it("stops at the organization's daily provider-cost cap, which the run cost cap does not see", async () => {
     const state = runState();
     const provider = reader(echo, { maxPagesPerJob: 1 });
@@ -1230,7 +1249,7 @@ describe("ocrDocument with the page reader", () => {
       ["PDF opt-in alone", { DOCSLURP_AUTO_IMAGE_PAGE_READER: undefined, DOCSLURP_AUTO_SCAN_PAGE_READER: "on" }, {}, {}],
       ["another organization", { DOCSLURP_AUTO_SCAN_PAGE_READER_ORG_IDS: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee" }, {}, {}],
       ["strict privacy", {}, { pipeline: { ...pipeline, privacyMode: "strict-privacy" } }, {}],
-      ["a capped run", {}, { pipeline: { ...pipeline, maxCostCents: 10 } }, {}],
+      ["a capped run with the capped-run switch off", { DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" }, { pipeline: { ...pipeline, maxCostCents: 10 } }, {}],
       ["an unknown region", {}, {}, { operatorCountry: undefined }],
     ] as const)("does not retain frames or send a read for %s", async (_label, flags, run, provider) => {
       const { jobs, scan, result } = await image("image/png", flags, run, provider);

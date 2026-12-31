@@ -18,7 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { ladderForbidsVision, poolMemberForBackend, priceAiUsageEvent } from "@docslurp/shared";
+import { ladderForbidsVision, pageCredits, poolMemberForBackend, priceAiUsageEvent } from "@docslurp/shared";
 
 import {
   autoScanPageImageReaderProvider,
@@ -36,7 +36,7 @@ import {
 import type { UsageEvent } from "../models.js";
 import { modelImageTarget } from "../lib/raster-fit.js";
 import { collapseRunawayRepeats } from "../lib/runaway-repeats.js";
-import { isCostCapExceeded } from "../pipeline/checkpoints.js";
+import { costCapPagesRemaining, isCostCapExceeded } from "../pipeline/checkpoints.js";
 import { RunPolicyError } from "../lib/document-failure.js";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import { UnfundedPagesError } from "../pipeline/page-basis.js";
@@ -357,6 +357,13 @@ export interface PageImageReadUse {
   onRead(page: PageImageInput, read: { text: string; inputTokens: number; outputTokens: number }): void;
 }
 
+/** The billed page charge one read on this route can add (usage-ledger.ts chargeOcrPage / chargeRichPage), in cents. */
+function readerPageChargeCents(ledger: PageReaderContext["state"]["usageLedger"], metric: string): number {
+  const option = ledger.optionPageClass?.();
+  if (option) return pageCredits(option, 1);
+  return pageCredits(OCR_PAGE_READ_METRICS.has(metric) && ledger.ocrPageClass?.() !== false ? "ocr" : "rich", 1);
+}
+
 /**
  * Send `pages` to `provider` in jobs of at most `maxPagesPerJob`, all under the run's explicit tenant scope (organization
  * and run): never a job without an organization, never pages of another run. Each PNG is re-checked by signature, byte
@@ -425,6 +432,16 @@ export async function readPageImagesWithProvider(
     bump(summary.skipped, "budget", ready.length - allowed);
     console.warn(`${use.logTag} budget spent document=${ctx.documentId} max=${ctx.maxPages}: ${ready.length - allowed} pages are not sent`);
     ready.length = allowed;
+  }
+  // A cost-capped run sends no more pages than its remaining spend pays for at this route's page charge (a page the
+  // run already charged still counts one: the bound errs toward fewer reads, never past the cap).
+  const funded = (run.pipeline?.maxCostCents ?? 0) > 0
+    ? costCapPagesRemaining(ctx.state as WorkflowState, readerPageChargeCents(ctx.state.usageLedger, use.metric))
+    : Number.POSITIVE_INFINITY;
+  if (ready.length > funded) {
+    bump(summary.skipped, "cost-cap", ready.length - funded);
+    console.warn(`${use.logTag} cost cap document=${ctx.documentId}: ${ready.length - funded} of ${ready.length} pages are not sent`);
+    ready.length = funded;
   }
   if (!ready.length) return logSummary(summary, ctx, use);
   // Reserve before awaiting the warm gate so concurrent calls cannot pass the document budget together.

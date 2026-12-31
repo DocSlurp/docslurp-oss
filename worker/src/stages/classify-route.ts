@@ -55,6 +55,7 @@ import { pageEvidenceFromLayout, pageTableDecision, type PageTableDecision } fro
 import { encodingMathVisionFlags, TEXT_LAYER_TABLE_FLAGS, VISION_TABLE_FLAGS, type PageEncodingRoute } from "../lib/doppler-encoding-facts.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
 import { RASTER_MATH_MAX_CHARS } from "./ocr-raster-math.js";
+import { scanHasEquationLayout } from "../lib/scan-equation-layout.js";
 import { FRAGMENTARY_OCR_LAYER_REASON, UNMAPPED_GLYPH_REASON } from "../lib/doppler-page-facts-evidence.js";
 import { SPARSE_PAGE_WORDS, pageAlignedTexts, pageEvidenceWordCount, type PageImageEvidence, type PageTextLayerEvidence } from "../lib/page-image-evidence.js";
 import { pageTextYield } from "../lib/page-yield-evidence.js";
@@ -705,6 +706,13 @@ function buildEvidencePages(
           flattenedMath(text)) {
         scanSignals.push(OCR_EQUATION_SIGNAL);
       }
+      // A recogniser has no formula model, so a scanned equation page often keeps none of its operators. Its line
+      // layout still shows the equations (lib/scan-equation-layout.ts). Same queued read, cap and corroboration.
+      if (args.ocrRasterMath === "queued" && aligned && fullPageScan && !ocrLayerScan && text.trim() &&
+          !scanSignals.includes(OCR_EQUATION_SIGNAL) && !scanSignals.includes(RASTER_MATH_SIGNAL) &&
+          !/<table\b/i.test(text) && mathCandidateText(text) && scanHasEquationLayout(text)) {
+        scanSignals.push(OCR_EQUATION_SIGNAL, SCAN_EQUATION_LAYOUT_SIGNAL);
+      }
       // Leave recognizable math and forms to their existing model paths. This signal is evidence only.
       if (fullPageScan && (entry.route === "straightforward-text" || entry.route === "handwriting-or-degraded") &&
           !entry.specializedContent?.length && !layout?.encodings?.mathFlags.length && !layout?.mixedRasterRegion) {
@@ -924,6 +932,8 @@ export function stricterReadBudget(a: "encoding-read" | "table-rescue" | null | 
   return a === "encoding-read" || b === "encoding-read" ? "encoding-read" : a === "table-rescue" || b === "table-rescue" ? "table-rescue" : null;
 }
 export const OCR_EQUATION_SIGNAL = "ocr-equation-candidate";
+/** Beside OCR_EQUATION_SIGNAL when the candidate came from a scan transcript's line layout, not from its symbols. */
+export const SCAN_EQUATION_LAYOUT_SIGNAL = "scan-equation-layout";
 export const RASTER_MATH_SIGNAL = "encoding-raster-math";
 export const ENCODING_MATH_GRID_SIGNAL = "encoding-math-grid";
 export const ENCODING_RASTER_TABLE_SIGNAL = "encoding-table-raster-candidate";
