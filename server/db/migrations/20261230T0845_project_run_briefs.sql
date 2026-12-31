@@ -1298,6 +1298,17 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
+-- Repair any pre-existing blank-org document_cleanup_queue rows enqueued by older workers for legacy null-org runs
+-- BEFORE computing `user_root_authorized`, so a single migration pass reaches the exact idempotent steady state.
+UPDATE public.document_cleanup_queue dcq
+SET org_id = coalesce(d.org_id, r.org_id, p.org_id)
+FROM public.documents d
+LEFT JOIN public.project_runs r ON r.id = d.run_id
+LEFT JOIN public.projects p ON p.id = coalesce(d.project_id, r.project_id)
+WHERE dcq.document_id = d.id
+  AND coalesce(btrim(dcq.org_id), '') = ''
+  AND coalesce(d.org_id, r.org_id, p.org_id) IS NOT NULL;
+--> statement-breakpoint
 -- Persist per-row DB-verified user-root authorization on `document_cleanup_queue` at enqueue time
 -- so offboarded users' legitimate document cleanup still authorizes ONLY that originating row
 -- without ever pooling unverified queue `user_id` values across an organization's batch.
@@ -1629,16 +1640,6 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
--- Repair any pre-existing blank-org document_cleanup_queue rows enqueued by older workers for legacy null-org runs.
-UPDATE public.document_cleanup_queue dcq
-SET org_id = coalesce(d.org_id, r.org_id, p.org_id)
-FROM public.documents d
-LEFT JOIN public.project_runs r ON r.id = d.run_id
-LEFT JOIN public.projects p ON p.id = coalesce(d.project_id, r.project_id)
-WHERE dcq.document_id = d.id
-  AND coalesce(btrim(dcq.org_id), '') = ''
-  AND coalesce(d.org_id, r.org_id, p.org_id) IS NOT NULL;
---> statement-breakpoint
 DO $$
 BEGIN
   IF NOT EXISTS (
@@ -1834,27 +1835,69 @@ BEGIN
      OR (TG_OP = 'UPDATE' AND OLD.kind <> 'storage_prefix' AND NEW.kind <> 'storage_prefix') THEN
     IF is_worker_role AND pg_trigger_depth() <= 1 THEN
       IF TG_OP = 'INSERT' THEN
-        IF NEW.kind IN ('vector_table', 'vector_prefix') THEN
-          RAISE EXCEPTION 'worker role cannot directly enqueue vector_table or vector_prefix cleanup rows'
+        IF NEW.kind IN ('vector_table', 'vector_prefix', 'upload_original', 'upload_skipped') THEN
+          RAISE EXCEPTION 'worker role cannot directly enqueue % cleanup rows', NEW.kind
             USING ERRCODE = '55000';
         END IF;
-        IF NEW.not_before > now() + interval '15 minutes' THEN
+        -- Match legitimate producer windows per kind while keeping all worker inserts strictly bounded:
+        -- * summary_tree_document artifactWatch tombstones: 1 day (+5m skew),
+        -- * doppler_folder superseded-run grace: 1 hour (+5m skew),
+        -- * all other worker-enqueued kinds (summary_tree_document cleanup, vector_rows): 15 minutes.
+        IF NEW.kind = 'summary_tree_document' AND NEW.payload->>'artifactWatch' = 'true' THEN
+          IF NEW.not_before > now() + interval '1 day' + interval '5 minutes' THEN
+            RAISE EXCEPTION 'worker role summary_tree_document watch not_before exceeds maximum window'
+              USING ERRCODE = '55000';
+          END IF;
+        ELSIF NEW.kind = 'doppler_folder' THEN
+          IF NEW.not_before > now() + interval '1 hour' + interval '5 minutes' THEN
+            RAISE EXCEPTION 'worker role doppler_folder not_before exceeds maximum grace window'
+              USING ERRCODE = '55000';
+          END IF;
+        ELSIF NEW.not_before > now() + interval '15 minutes' THEN
           RAISE EXCEPTION 'worker role storage_cleanup_queue insert not_before exceeds maximum grace window'
             USING ERRCODE = '55000';
         END IF;
       ELSE
+        -- Freeze kind, org_id, target, artifact_uris on all non-storage_prefix worker updates.
+        -- Freeze payload on every kind except summary_tree_document (where projectId/documentId/artifactWatch stay immutable),
+        -- and allow reason transitions only on ordinary (non-watch) summary_tree_document cleanup merges.
         IF NEW.kind IS DISTINCT FROM OLD.kind
            OR NEW.org_id IS DISTINCT FROM OLD.org_id
            OR NEW.target IS DISTINCT FROM OLD.target
-           OR NEW.reason IS DISTINCT FROM OLD.reason
+           OR NEW.artifact_uris IS DISTINCT FROM OLD.artifact_uris
+           OR (
+             NEW.reason IS DISTINCT FROM OLD.reason
+             AND NOT (
+               OLD.kind = 'summary_tree_document'
+               AND coalesce(OLD.payload->>'artifactWatch', '') <> 'true'
+               AND coalesce(NEW.payload->>'artifactWatch', '') <> 'true'
+             )
+           )
+           OR (
+             NEW.payload IS DISTINCT FROM OLD.payload
+             AND (
+               OLD.kind <> 'summary_tree_document'
+               OR NEW.payload->>'projectId' IS DISTINCT FROM OLD.payload->>'projectId'
+               OR NEW.payload->>'documentId' IS DISTINCT FROM OLD.payload->>'documentId'
+               OR NEW.payload->>'artifactWatch' IS DISTINCT FROM OLD.payload->>'artifactWatch'
+             )
+           )
            OR (
              NEW.not_before > now() + interval '1 day' + interval '5 minutes'
              AND NOT (
                OLD.kind = 'upload_original'
-               AND NEW.last_error = 'Original upload ownership cannot be verified'
+               AND NEW.last_error IS NOT DISTINCT FROM 'Original upload ownership cannot be verified'
+               AND NEW.not_before = 'infinity'::timestamptz
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM public.upload_cleanup_owners uco
+                 WHERE uco.original_key = OLD.target
+                   AND uco.sealed_key IS NOT DISTINCT FROM (OLD.payload->>'sealedKey')
+                   AND uco.org_id = OLD.org_id
+               )
              )
            ) THEN
-          RAISE EXCEPTION 'worker role cannot mutate storage_cleanup_queue identity fields or set unbounded not_before'
+          RAISE EXCEPTION 'worker role cannot mutate storage_cleanup_queue authorization fields or set unbounded not_before'
             USING ERRCODE = '55000';
         END IF;
       END IF;
@@ -2101,6 +2144,20 @@ BEGIN
             )
        ) THEN
       RAISE EXCEPTION 'worker role cannot insert documents with missing/mismatched org_id, project_id, run_id, or user_id'
+        USING ERRCODE = '55000';
+    END IF;
+    -- Worker roles cannot forge canonical version chains, reindex links, or pre-superseded/pre-purged
+    -- documents on INSERT (preventing trigger-0021 supersession smuggling against live documents).
+    IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+       AND EXISTS (
+         SELECT 1
+         FROM new_rows n
+         WHERE n.canonical_id IS NOT NULL
+            OR n.reindex_of IS NOT NULL
+            OR n.superseded_at IS NOT NULL
+            OR n.purged_at IS NOT NULL
+       ) THEN
+      RAISE EXCEPTION 'worker role cannot insert documents with canonical_id, reindex_of, superseded_at, or purged_at'
         USING ERRCODE = '55000';
     END IF;
     -- Worker roles cannot link inserted documents to cross-org documents via reuse/dedup/version columns.
@@ -2704,14 +2761,39 @@ DECLARE
   batch_size integer;
   has_violation boolean;
 BEGIN
-  -- Fast O(N) exit via HashSetOp Except when no source/parse/ownership/link/superseded column changed.
+  -- Fast O(N) check before the column-diff fast-exit: block worker roles from reverting a
+  -- completed document back to queued/processing (which would allow re-firing trigger 0021
+  -- canonical supersession) without forcing normal bulk status->completed updates into the full body.
+  IF EXISTS (
+    SELECT o.id FROM old_rows o WHERE o.status = 'completed'
+    INTERSECT
+    SELECT n.id FROM new_rows n WHERE n.status IN ('queued', 'processing')
+  ) THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = 'public.documents'::regclass;
+
+    IF NOT coalesce(is_table_owner, false)
+       AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+      RAISE EXCEPTION 'worker role cannot revert completed documents to queued or processing'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+
+  -- Fast O(N) exit via HashSetOp Except when no source/parse/ownership/link/version/superseded column changed.
   IF NOT EXISTS (
-    SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key, n.superseded_at, n.purged_at, n.source_materialization_blocked, n.run_id,
+    SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key,
+           n.canonical_id, n.indexing_mode, n.created_at, n.superseded_at, n.purged_at,
+           n.source_materialization_blocked, n.run_id,
            n.reused_from_document_id, n.deduped_from_document_id, n.previous_version_id,
            n.superseded_by_document_id, n.reindex_of
     FROM new_rows n
     EXCEPT
-    SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key, o.superseded_at, o.purged_at, o.source_materialization_blocked, o.run_id,
+    SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key,
+           o.canonical_id, o.indexing_mode, o.created_at, o.superseded_at, o.purged_at,
+           o.source_materialization_blocked, o.run_id,
            o.reused_from_document_id, o.deduped_from_document_id, o.previous_version_id,
            o.superseded_by_document_id, o.reindex_of
     FROM old_rows o
@@ -2730,12 +2812,14 @@ BEGIN
   -- against any key, purged_at, or run reassignment even by the owner.
   IF coalesce(is_table_owner, false)
      AND NOT EXISTS (
-       SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key, n.superseded_at, n.purged_at, n.run_id,
+       SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key,
+              n.canonical_id, n.indexing_mode, n.created_at, n.superseded_at, n.purged_at, n.run_id,
               n.reused_from_document_id, n.deduped_from_document_id, n.previous_version_id,
               n.superseded_by_document_id, n.reindex_of
        FROM new_rows n
        EXCEPT
-       SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key, o.superseded_at, o.purged_at, o.run_id,
+       SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key,
+              o.canonical_id, o.indexing_mode, o.created_at, o.superseded_at, o.purged_at, o.run_id,
               o.reused_from_document_id, o.deduped_from_document_id, o.previous_version_id,
               o.superseded_by_document_id, o.reindex_of
        FROM old_rows o
@@ -2839,39 +2923,60 @@ BEGIN
         USING ERRCODE = '55000';
     END IF;
 
-    -- Worker roles cannot reassign documents.org_id, user_id, or project_id, nor attach a document to a foreign run.
+    -- Worker roles cannot reassign documents.org_id, user_id, project_id, run_id, reindex_of, or created_at
+    -- (prevents moving live documents onto expired runs or forging version/reindex chains).
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
-         SELECT o.id, o.org_id, o.user_id, o.project_id FROM old_rows o
+         SELECT o.id, o.org_id, o.user_id, o.project_id, o.run_id, o.reindex_of, o.created_at FROM old_rows o
          EXCEPT
-         SELECT n.id, n.org_id, n.user_id, n.project_id FROM new_rows n
+         SELECT n.id, n.org_id, n.user_id, n.project_id, n.run_id, n.reindex_of, n.created_at FROM new_rows n
        ) THEN
-      RAISE EXCEPTION 'worker role cannot mutate documents tenant ownership columns (org_id, user_id, project_id)'
+      RAISE EXCEPTION 'worker role cannot mutate documents ownership, run_id, reindex_of, or created_at columns'
         USING ERRCODE = '55000';
     END IF;
 
+    -- Worker roles cannot downgrade documents.indexing_mode from 'full' (prevents forging partial-backfill retirement).
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
-         SELECT 1
-         FROM (
-           SELECT n.id, n.org_id, n.project_id, n.run_id
-           FROM new_rows n
-           EXCEPT
-           SELECT o.id, o.org_id, o.project_id, o.run_id
-           FROM old_rows o
-         ) ch
-         LEFT JOIN public.projects p ON p.id = ch.project_id
-         LEFT JOIN public.project_runs r ON r.id = ch.run_id
-         LEFT JOIN public.projects rp ON rp.id = r.project_id
-         WHERE ch.run_id IS NOT NULL
-           AND (
-             r.id IS NULL
-             OR coalesce(ch.org_id, p.org_id) IS NULL
-             OR coalesce(r.org_id, rp.org_id) IS DISTINCT FROM coalesce(ch.org_id, p.org_id)
-           )
+         SELECT o.id FROM old_rows o WHERE o.indexing_mode = 'full'
+         INTERSECT
+         SELECT n.id FROM new_rows n WHERE n.indexing_mode IS DISTINCT FROM 'full'
        ) THEN
-      RAISE EXCEPTION 'worker role cannot attach documents to a run in another organization'
+      RAISE EXCEPTION 'worker role cannot downgrade documents.indexing_mode from full'
         USING ERRCODE = '55000';
+    END IF;
+
+    -- Worker roles cannot mutate documents.canonical_id except clearing it to NULL while retiring an
+    -- existing non-full partial-backfill temporary document (`adoptBackfillDocuments`).
+    IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+       AND EXISTS (
+         SELECT o.id, o.canonical_id FROM old_rows o
+         EXCEPT
+         SELECT n.id, n.canonical_id FROM new_rows n
+       ) THEN
+      IF (
+        SELECT count(*)
+        FROM old_rows o
+        JOIN new_rows n ON n.id = o.id
+        WHERE o.canonical_id IS DISTINCT FROM n.canonical_id
+          AND NOT (
+            n.canonical_id IS NULL
+            AND o.superseded_at IS NULL
+            AND n.superseded_at IS NOT NULL
+            AND o.indexing_mode <> 'full'
+            AND EXISTS (
+              SELECT 1
+              FROM public.project_runs r
+              WHERE r.id = o.run_id
+                AND r.kind = 'full-index'
+                AND jsonb_typeof(r.pipeline -> 'stageSubset') = 'array'
+                AND jsonb_array_length(r.pipeline -> 'stageSubset') > 0
+            )
+          )
+      ) > 0 THEN
+        RAISE EXCEPTION 'worker role cannot mutate documents.canonical_id outside partial-backfill retirement'
+          USING ERRCODE = '55000';
+      END IF;
     END IF;
 
     -- Worker roles cannot link updated documents to cross-org documents via reuse/dedup/version columns.

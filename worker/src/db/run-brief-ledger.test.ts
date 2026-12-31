@@ -34,7 +34,8 @@ import {
   purgeSupersededDocuments,
 } from "./superseded-purge.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
-import { createMigratedDatabase } from "../test/migrated-db.js";
+import { enqueueSummaryTreeCleanup, watchSummaryTreeArtifact } from "../summary-tree/state-store.js";
+import { applyMigration, createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
 let db: PGlite;
@@ -3959,6 +3960,233 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`delete from storage_cleanup_queue where target in ('u1/r24_leg_n1/', 'u1/r24_racq/')`;
     await sql`delete from document_cleanup_queue where document_id in ('d24_leg_n1', 'd24_racq')`;
     await sql`delete from audit_log where resource_id in ('r24_leg_n1', 'r24_racq')`;
+
+    // 7n. Round 25 regressions (Architect R24 #1-#3 + Security R24 #1-#2 + Adversarial R24-B1/B2/B3/M1):
+    //     - Architect R24 #1 & #2: Real watchSummaryTreeArtifact (1-day watch + conflict), doppler_folder (1-hour grace),
+    //       and repeated enqueueSummaryTreeCleanup (document_corrected -> pii_withheld) all succeed as docslurp_worker,
+    //       while over-limit windows and direct vector_table/vector_prefix/upload_original/upload_skipped inserts fail (55000).
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Valid 1-day summary_tree_document artifact watch + ON CONFLICT merge:
+      await watchSummaryTreeArtifact(tx as never, {
+        scope: { orgId: "o1", projectId: "p1" },
+        documentId: "d1",
+        artifactRoot: "u1/r1/summary-tree/d1-a",
+      });
+      await watchSummaryTreeArtifact(tx as never, {
+        scope: { orgId: "o1", projectId: "p1" },
+        documentId: "d1",
+        artifactRoot: "u1/r1/summary-tree/d1-b",
+      });
+      // Over-limit watch (2 days) rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values (
+            'summary_tree_document', 'o1', 'o1|p1|d1_bad_watch|artifact-watch',
+            '{"projectId":"p1","documentId":"d1_bad_watch","artifactWatch":true}'::jsonb,
+            'summary_tree_artifact_watch', now() + interval '2 days'
+          )
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Valid 1-hour doppler_folder insert succeeds; 2-hour rejected:
+      await tx`
+        insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+        values ('doppler_folder', 'o1', 'u1/r25/doppler/', '{}'::jsonb, 'doppler_superseded', now() + interval '1 hour')
+      `;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values ('doppler_folder', 'o1', 'u1/r25_bad/doppler/', '{}'::jsonb, 'doppler_superseded', now() + interval '2 hours')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Repeated enqueueSummaryTreeCleanup changing reason (document_corrected -> pii_withheld) succeeds and merges payload:
+      await enqueueSummaryTreeCleanup(tx as never, {
+        scope: { orgId: "o1", projectId: "p1" },
+        documentId: "d1",
+        reason: "document_corrected",
+        artifactRoots: ["u1/r1/summary-tree/v1"],
+      });
+      await enqueueSummaryTreeCleanup(tx as never, {
+        scope: { orgId: "o1", projectId: "p1" },
+        documentId: "d1",
+        reason: "pii_withheld",
+        artifactRoots: ["u1/r1/summary-tree/v2"],
+      });
+      // Non-watch summary_tree_document over 15m rejected, and direct upload_original/upload_skipped rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values ('summary_tree_document', 'o1', 'o1|p1|d25_slow', '{"projectId":"p1","documentId":"d25_slow"}'::jsonb, 'document_gone', now() + interval '30 minutes')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+          values ('upload_original', 'o2', 'u2/s25/raw/orig.pdf', '{"sealedKey":"u2/s25/raw/sealed.pdf"}'::jsonb, 'forged')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+          values ('upload_skipped', 'o2', 'u2/s25/raw/skip.pdf', '{}'::jsonb, 'forged')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    const [r25SummaryCleanup] = await sql<{ reason: string; roots: string[] }[]>`
+      select reason, array(select jsonb_array_elements_text(payload->'artifactRoots') order by 1) as roots
+      from storage_cleanup_queue
+      where kind = 'summary_tree_document' and target = 'o1|p1|d1'
+    `;
+    expect(r25SummaryCleanup).toEqual({
+      reason: "pii_withheld",
+      roots: ["u1/r1/summary-tree/v1", "u1/r1/summary-tree/v2"],
+    });
+    await sql`
+      delete from storage_cleanup_queue
+      where target in ('o1|p1|d1|artifact-watch', 'o1|p1|d1', 'u1/r25/doppler/')
+    `;
+
+    //     - Architect R24 #3, Security R24 #2 & Adversarial R24-B3:
+    //       * Worker cannot mutate payload on vector_table/vector_prefix,
+    //       * upload_original NULL/unrelated/verified 'infinity' updates all fail (55000),
+    //       * genuinely unverified upload_original with exact message + 'infinity' and normal 1h deferrals succeed.
+    await sql`
+      insert into upload_cleanup_owners (original_key, sealed_key, org_id)
+      values ('u2/s25_ver/raw/orig.pdf', 'u2/s25_ver/raw/sealed.pdf', 'o2')
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+      values
+        ('vector_table', 'o2', 'o2|p2_old|m|4', '{"projectId":"p2_old","embeddingModel":"m","dimension":4}'::jsonb, 'project_deleted', now()),
+        ('upload_original', 'o2', 'u2/s25_ver/raw/orig.pdf', '{"sealedKey":"u2/s25_ver/raw/sealed.pdf"}'::jsonb, 'upload_sealed', now()),
+        ('upload_original', 'o2', 'u2/s25_unver/raw/orig.pdf', '{"sealedKey":"u2/s25_unver/raw/sealed.pdf"}'::jsonb, 'upload_sealed', now())
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Payload mutation on vector_table rejected (55000):
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = '{"projectId":"p2","embeddingModel":"m","dimension":4}'::jsonb
+          where kind = 'vector_table' and target = 'o2|p2_old|m|4'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // NULL last_error + infinity rejected (closes 3-valued SQL NULL trap):
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set not_before = 'infinity'::timestamptz
+          where kind = 'upload_original' and target = 'u2/s25_ver/raw/orig.pdf'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Unrelated last_error + infinity rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set last_error = 'transient s3 error', not_before = 'infinity'::timestamptz
+          where kind = 'upload_original' and target = 'u2/s25_unver/raw/orig.pdf'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Verified upload_original + exact message + infinity rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set last_error = 'Original upload ownership cannot be verified', not_before = 'infinity'::timestamptz
+          where kind = 'upload_original' and target = 'u2/s25_ver/raw/orig.pdf'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Normal 1-hour deferral on verified upload_original succeeds:
+      await tx`
+        update storage_cleanup_queue
+        set attempts = attempts + 1, last_error = 'transient s3 error', not_before = now() + interval '1 hour'
+        where kind = 'upload_original' and target = 'u2/s25_ver/raw/orig.pdf'
+      `;
+      // Genuinely unverified upload_original + exact message + 'infinity' succeeds:
+      await tx`
+        update storage_cleanup_queue
+        set attempts = attempts + 1, last_error = 'Original upload ownership cannot be verified', not_before = 'infinity'::timestamptz
+        where kind = 'upload_original' and target = 'u2/s25_unver/raw/orig.pdf'
+      `;
+    });
+    await sql`delete from upload_cleanup_owners where original_key = 'u2/s25_ver/raw/orig.pdf'`;
+    await sql`
+      delete from storage_cleanup_queue
+      where target in ('o2|p2_old|m|4', 'u2/s25_ver/raw/orig.pdf', 'u2/s25_unver/raw/orig.pdf')
+    `;
+
+    //     - Security R24 #1: Legacy 1-segment org-level URI rejects empty projectId on document cleanup (requireProjectId=true),
+    //       and accepts valid projectId on legacy 1-segment org-level URI.
+    await sql`
+      insert into document_cleanup_queue (
+        document_id, org_id, project_id, user_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids, not_before
+      ) values
+        (
+          'd25_leg1_empty_proj', 'o1', '', 'u1', 'r1', null,
+          false, false, false,
+          '[{"backend":"lancedb","uri":"/tmp/lancedb/o1/vectors-model-4","table":"chunks"}]'::jsonb,
+          '{}', '{}', now()
+        ),
+        (
+          'd25_leg1_valid_proj', 'o1', 'p1', 'u1', 'r1', null,
+          false, false, false,
+          '[{"backend":"lancedb","uri":"/tmp/lancedb/o1/vectors-model-4","table":"chunks"}]'::jsonb,
+          '{}', '{}', now()
+        )
+    `;
+    const r25Leg1Vectors: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainDocumentCleanupQueue(
+        sql as never,
+        { bucket: "b", listKeys: async () => ({ keys: [] }), deleteKeys: async () => {} },
+        {
+          graceSeconds: 0,
+          batchSize: 10,
+          deleteSources: false,
+          lancedbRoot: "/tmp/lancedb",
+          deleteVectorRows: async (args) => { r25Leg1Vectors.push(`${args.uri}#${args.table}:${args.documentIds.join(",")}`); },
+        },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r25Leg1Vectors).toEqual([
+      "/tmp/lancedb/o1/vectors-model-4#chunks:d25_leg1_valid_proj",
+      "/tmp/lancedb/o1/vectors-model-4#summaries:d25_leg1_valid_proj",
+    ]);
+
+    //     - Adversarial R24-B1 & R24-B2: Worker cannot insert documents with canonical_id/reindex_of,
+    //       nor mutate canonical_id, reindex_of, created_at, run_id, downgrade indexing_mode from full,
+    //       or revert completed status to processing.
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, canonical_id)
+          values ('d25_forged_canon', 'o2', 'u2', 'p2', 'r_other', 'f.pdf', 'application/pdf', 'u2/r_other/raw/f.pdf', 'completed', 1, 'canon_forged')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set canonical_id = 'canon_forged' where id = 'd_other'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set reindex_of = 'd_done' where id = 'd_other'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set run_id = 'r_done' where id = 'd_other'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set indexing_mode = 'map' where id = 'd_other'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set created_at = now() - interval '90 days' where id = 'd_other'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'processing' where id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {
@@ -4063,4 +4291,40 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       { normalized_key: "u2/r14_keep/raw/o2.pdf", org_id: "o2" },
     ]);
   }, 60_000);
+
+  it("repairs pre-existing blank-org document_cleanup_queue rows and computes user_root_authorized identically on first pass and replay (Architect R24 #4)", async () => {
+    const replayDb = await createMigratedDatabase({ stopBefore: "20261230T0845_project_run_briefs" });
+    try {
+      await replayDb.exec(`
+        insert into "user" (id, email, name) values ('u_rep', 'rep@mvidia.test', 'Replay User');
+        insert into organizations (id, name, created_by_user_id) values ('o_rep', 'MVIDIA Replay', 'u_rep');
+        insert into projects (id, org_id, user_id, name) values ('p_rep', 'o_rep', 'u_rep', 'Replay Proj');
+        insert into project_runs (id, org_id, user_id, project_id, kind, status, stage)
+        values
+          ('r_rep_explicit', 'o_rep', 'u_rep', 'p_rep', 'ingest', 'completed', 'completed'),
+          ('r_rep_null', 'o_rep', 'u_rep', 'p_rep', 'ingest', 'completed', 'completed');
+        begin;
+        set local session_replication_role = replica;
+        update project_runs set org_id = null where id = 'r_rep_null';
+        commit;
+        insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+        values ('d_rep_null', null, 'u_rep', 'p_rep', 'r_rep_null', 'rep.pdf', 'application/pdf', 'u_rep/r_rep_null/raw/rep.pdf', 'completed', 1);
+        insert into document_cleanup_queue (document_id, org_id, user_id, project_id, run_id, source_key, delete_source, vector_targets)
+        values ('d_rep_null', '', 'u_rep', 'p_rep', 'r_rep_null', 'u_rep/r_rep_null/raw/rep.pdf', false, '[{"backend":"lancedb","embeddingModel":"m","dimension":4}]'::jsonb);
+      `);
+      await applyMigration(replayDb, "20261230T0845_project_run_briefs");
+      const firstPass = (await replayDb.query<{ document_id: string; org_id: string; user_root_authorized: boolean }>(
+        `select document_id, org_id, user_root_authorized from document_cleanup_queue where document_id = 'd_rep_null'`,
+      )).rows;
+      expect(firstPass).toEqual([{ document_id: "d_rep_null", org_id: "o_rep", user_root_authorized: true }]);
+
+      await applyMigration(replayDb, "20261230T0845_project_run_briefs");
+      const secondPass = (await replayDb.query<{ document_id: string; org_id: string; user_root_authorized: boolean }>(
+        `select document_id, org_id, user_root_authorized from document_cleanup_queue where document_id = 'd_rep_null'`,
+      )).rows;
+      expect(secondPass).toEqual(firstPass);
+    } finally {
+      await replayDb.close();
+    }
+  }, 120_000);
 });

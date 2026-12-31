@@ -1041,7 +1041,11 @@ const CANONICAL_VECTOR_LEAF = /^vectors-([A-Za-z0-9._~%!'()*-]+)-([1-9][0-9]*)$/
  * True when a direct LanceDB target URI matches a canonical namespace anchored under
  * `<lancedbRoot>/<orgId>/` (either project-scoped `<projectId>/vectors-<encodedModel>-<dim>`
  * verified via `VectorNamespaceManager.getEmbeddingLocation` round-trip, or a legacy
- * org-level `<leaf>` without traversal, query strings, fragments, or whitespace).
+ * pre-0082 org-level `<leaf>` without traversal, query strings, fragments, or whitespace).
+ * When `requireProjectId` is true (document cleanup & non-legacy project vector drops),
+ * a valid `SAFE_ID` `projectId` is required across all URI shapes and must match the
+ * project segment on 2-segment project-scoped URIs (legacy 1-segment org-level URIs
+ * predate project directories and carry no project segment in the path).
  */
 function isOrgAnchoredLanceDbUri(
   lancedbRoot: string,
@@ -1052,6 +1056,7 @@ function isOrgAnchoredLanceDbUri(
   requireProjectId = false,
 ): boolean {
   if (!SAFE_ID.test(orgId) || !isLanceDbVectorTable(table)) return false;
+  if (requireProjectId && (!projectId || !SAFE_ID.test(projectId))) return false;
   const trimmedRoot = lancedbRoot.trim().replace(/\/+$/, "");
   if (!trimmedRoot || !uri || uri !== uri.trim() || /[\x00-\x1f\x7f\\?#]/.test(uri)) return false;
   const prefix = `${trimmedRoot}/${orgId}/`;
@@ -1063,7 +1068,7 @@ function isOrgAnchoredLanceDbUri(
     const [segProjectId, leaf] = segs as [string, string];
     if (!SAFE_ID.test(segProjectId)) return false;
     if (requireProjectId) {
-      if (!projectId || !SAFE_ID.test(projectId) || segProjectId !== projectId) return false;
+      if (segProjectId !== projectId) return false;
     } else if (projectId !== "" && (!SAFE_ID.test(projectId) || segProjectId !== projectId)) {
       return false;
     }
@@ -3267,7 +3272,7 @@ export async function drainStorageCleanupQueue(
             : [resolveVectorLocation(options.lancedbRoot, row.org_id ?? "", payloadProjectId(row.payload), {
                 ...(row.payload as VectorTarget),
                 backend: "lancedb",
-              })];
+              }, true)];
           if (locations.length === 0 || locations.some((location) => !location)) throw new Error(`Unresolvable vector table: ${row.target}`);
           for (const location of locations as VectorLocation[]) {
             await dropVectorTable(location);
