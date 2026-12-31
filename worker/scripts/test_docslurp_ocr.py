@@ -1270,14 +1270,29 @@ class ColumnOrderTest(unittest.TestCase):
         lines = self.read(intro + pairs).replace('\n\n', '\n').split('\n')
         self.assertEqual(lines[3:], [f'term line {index} meaning line {index}' for index in range(8)])
 
+    def test_closely_set_justified_columns_read_one_after_another(self):
+        # Padded boxes leave less than a line's height between two justified columns; line numbers stand in a wider gutter.
+        tight = self.column('left', 50, 330, 14) + self.column('right', 338, 650, 14)
+        marks = [_line(str(5 * (index + 1)), 336, 352, 180 + 100 * index) for index in range(3)]
+        numbered = self.column('left', 50, 330, 14) + self.column('right', 360, 650, 14) + marks
+        for items in (tight, numbered):
+            for rtl in (False, True):
+                with self.subTest(marks=len(items) - 28, rtl=rtl):
+                    text = self.read(items, rtl)
+                    first, second = ('right', 'left') if rtl else ('left', 'right')
+                    self.assertLess(text.index(f'{first} line 13'), text.index(f'{second} line 0'))
+                    self.assertEqual(sorted(text.split()), sorted(' '.join(item['text'] for item in items).split()))
+
     def test_weak_gutter_evidence_keeps_the_line_order(self):
         module = _load_module()
-        # Too few lines on one side, a column of short cells, and a gutter narrower than a line is tall: one region each.
+        # Too few lines on one side, a column of short cells, and a tight gutter the first column's ragged lines mostly
+        # stop short of (a table's cells, not justified text): one region each.
         few = self.column('left', 50, 330, 8) + self.column('right', 370, 650, 3)
         cells = self.column('left', 50, 330, 8) + self.column('n', 370, 400, 8)
-        narrow = self.column('left', 50, 330, 8) + self.column('right', 338, 650, 8)
-        for items in (few, cells, narrow):
+        ragged = [_line(f'left line {index}', 50, 330 - 40 * (index % 3), 100 + 20 * index) for index in range(9)] + self.column('right', 338, 650, 9)
+        for items in (few, cells, ragged):
             self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in items])), 1)
+        for items in (few, cells):
             self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in items], True)), 1)
 
     def test_rows_that_break_across_every_column_stay_rows(self):

@@ -561,6 +561,8 @@ GUTTER_MAX_CROSSING = 0.08   # share of boxes that may cross a gutter (full-widt
 ROW_GAP = 0.6                # a vertical gap this many heights tall across every column is a row boundary
 ROW_MIN_BOUNDARIES = 2       # this many row boundaries make candidate columns a grid of rows (a table): read row by row
 BAND_GAP = 3.0               # a full-width vertical gap this many heights tall separates independent bands
+GUTTER_TRIM = 0.25           # closely set columns: each side of a box is drawn in by this many heights (detection pads boxes)
+JUSTIFIED_SLACK = 1.0        # a line ends at a gutter when it stops within this many heights of it
 GRID_MIN_SHARED = 0.5        # in a grid, the row boundaries are at least this share of the breaks the busiest column has
 GRID_MIN_ALIGNED = 0.75      # in a grid, the cells of at least this share of the rows start or centre on the same line
 GRID_ALIGN = 0.5             # cells start (or centre) on the same line when they are within this many heights
@@ -574,16 +576,24 @@ ORDER_MAX_DEPTH = 6
 ORDER_MAX_BOXES = 4000
 
 
-def _gutters(entries, crossing, height):
+def _extent(entry, trim):
+    """A box's left and right edges drawn in by `trim` on each side (to its centre when it is narrower than that)."""
+    x0, x1 = entry['box'][0] + trim, entry['box'][2] - trim
+    return (x0, x1) if x0 <= x1 else ((x0 + x1) / 2,) * 2
+
+
+def _gutters(entries, crossing, height, trim=0.0):
     """Gutter cores: in each stretch of x covered by at most `crossing` boxes, the widest part at the lowest coverage
-    that is at least GUTTER_MIN_WIDTH heights wide, kept when COLUMN_MIN_BOXES boxes lie wholly on each side of it."""
+    that is at least GUTTER_MIN_WIDTH heights wide, kept when COLUMN_MIN_BOXES boxes lie wholly on each side of it.
+    Boxes count with their sides drawn in by `trim`."""
     events = []
-    for entry in entries:
-        events.append((entry['box'][0], 1))
-        events.append((entry['box'][2], -1))
+    extents = [_extent(entry, trim) for entry in entries]
+    for x0, x1 in extents:
+        events.append((x0, 1))
+        events.append((x1, -1))
     events.sort(key=lambda event: (event[0], -event[1]))
-    lefts = sorted(entry['box'][0] for entry in entries)
-    rights = sorted(entry['box'][2] for entry in entries)
+    lefts = sorted(x0 for x0, _ in extents)
+    rights = sorted(x1 for _, x1 in extents)
     segments = []
     cover = 0
     for index, (x, delta) in enumerate(events[:-1]):
@@ -630,9 +640,23 @@ def _median(values):
     return ordered[count // 2] if count % 2 else (ordered[count // 2 - 1] + ordered[count // 2]) / 2
 
 
-def _columns(entries, height, crossing):
-    """(columns left to right, boxes crossing a gutter) when the region splits into prose columns, else None."""
-    gutters = _gutters(entries, crossing, height)
+def _is_prose(column, height):
+    """Whether a column's boxes are lines of running text: wide at the median, with few short ones."""
+    widths = [entry['box'][2] - entry['box'][0] for entry in column]
+    return (_median(widths) >= COLUMN_MIN_ASPECT * height
+            and sum(width < COLUMN_SHORT_WIDTH * height for width in widths) <= COLUMN_MAX_SHORT * len(widths))
+
+
+def _columns(entries, height, crossing, narrow=False, rtl=False):
+    """(columns left to right, boxes crossing a gutter) when the region splits into prose columns, else None.
+
+    `narrow` looks for the gutters of closely set columns, which padded boxes all but close and marks in the gutter
+    (line numbers) cover: gutters are sought among the lines only (short boxes fall to the nearer column), with each
+    box's sides drawn in. Such a gutter is trusted only between justified columns: most lines of the column before it
+    end at it, as running text does and a table's cells do not."""
+    trim = GUTTER_TRIM * height if narrow else 0.0
+    lines = [entry for entry in entries if entry['box'][2] - entry['box'][0] >= COLUMN_SHORT_WIDTH * height] if narrow else entries
+    gutters = _gutters(lines, min(crossing, int(GUTTER_MAX_CROSSING * len(lines))), height, trim) if lines else []
     if not gutters:
         return None
     # Gutters are disjoint and in x order: a box crosses one when the first gutter starting right of its left edge ends
@@ -642,23 +666,28 @@ def _columns(entries, height, crossing):
     spanning = []
     columns = [[] for _ in range(len(cuts) + 1)]
     for entry in entries:
-        x0, x1 = entry['box'][0], entry['box'][2]
+        x0, x1 = _extent(entry, trim)
         first = bisect.bisect_right(starts, x0)
-        if first < len(gutters) and gutters[first][1] < x1:
+        if first < len(gutters) and gutters[first][1] < x1 and (not narrow or entry['box'][2] - entry['box'][0] >= COLUMN_SHORT_WIDTH * height):
             spanning.append(entry)
         else:
             columns[bisect.bisect_left(cuts, (x0 + x1) / 2)].append(entry)
+    if narrow:
+        if not all(columns):
+            return None
+        for index, (left, right) in enumerate(gutters):
+            # The ragged side of the column that ends at the gutter (the one that starts at it, right to left).
+            ends = [right - _extent(entry, trim)[0] if rtl else _extent(entry, trim)[1] - left
+                    for entry in columns[index + 1 if rtl else index] if entry['box'][2] - entry['box'][0] >= COLUMN_SHORT_WIDTH * height]
+            if 2 * sum(-JUSTIFIED_SLACK * height <= end for end in ends) < len(ends) or not ends:
+                return None
     # A gutter next to an empty column (one only crossing boxes sat beside) is no gutter.
     columns = [column for column in columns if column]
     if len(columns) < 2:
         return None
-    prose = []
-    for column in columns:
-        widths = [entry['box'][2] - entry['box'][0] for entry in column]
-        if len(column) < COLUMN_MIN_BOXES:
-            return None
-        prose.append(_median(widths) >= COLUMN_MIN_ASPECT * height
-                     and sum(width < COLUMN_SHORT_WIDTH * height for width in widths) <= COLUMN_MAX_SHORT * len(widths))
+    if any(len(column) < COLUMN_MIN_BOXES for column in columns):
+        return None
+    prose = [_is_prose(column, height) for column in columns]
     if not all(prose):
         # A form (short labels and fields) beside a paragraph reads apart from it only on clear evidence: one clean
         # division, a long dense paragraph, and fields that sit off the paragraph's lines. Labels that sit on the lines
@@ -819,6 +848,25 @@ def _column_groups(columns, spanning):
     return groups
 
 
+def _band_regions(band, columns, rtl, height, depth):
+    """A band between crossing boxes in reading order. The band is searched afresh (it may hold a table, or finer
+    columns). Where that leaves boxes of several of the region's columns in one region, the columns the whole region
+    already showed still stand, provided each holds running text there and they are not a table's rows."""
+    column_of = {id(entry): index for index, column in enumerate(columns) for entry in column}
+    regions = []
+    for region in reading_regions(band, rtl, height, depth + 1):
+        parts = {}
+        for entry in region:
+            parts.setdefault(column_of[id(entry)], []).append(entry)
+        parts = [parts[index] for index in sorted(parts)]   # `columns` come in reading order
+        if (len(parts) < 2 or any(len(part) < COLUMN_MIN_BOXES or not _is_prose(part, height) for part in parts)
+                or _is_grid(parts, _split_at_gaps(region, ROW_GAP * height), height)):
+            regions.append(region)
+        else:
+            regions += _flatten(reading_regions(part, rtl, height, depth + 1) for part in parts)
+    return regions
+
+
 def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=False):
     """The page's boxes as a list of regions in reading order; each region is then read line by line. `entries` carry a
     level-frame 'box' [x0, y0, x1, y1]. Columns read left to right (right to left for RTL scripts). With
@@ -835,10 +883,12 @@ def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=F
         parts = [reading_regions(band, rtl, height, depth + 1) for band in bands]
         if any(len(part) > 1 for part in parts):
             return _flatten(parts)
+    crossing = int(GUTTER_MAX_CROSSING * len(entries))
     found = _columns(entries, height, 0)
+    if found is None and crossing:
+        found = _columns(entries, height, crossing)
     if found is None:
-        crossing = int(GUTTER_MAX_CROSSING * len(entries))
-        found = _columns(entries, height, crossing) if crossing else None
+        found = _columns(entries, height, crossing, True, rtl)
     if found is None:
         # No columns across the whole region: a block set apart by a smaller gap (a table over two columns, a figure
         # and its paragraph under a heading) may still hold some. The split is kept only when it finds them, and never
@@ -895,7 +945,7 @@ def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=F
             edge = _centre_y(spanner) if spanner else float('inf')
             band = [entry for entry in inside if previous <= _centre_y(entry) < edge]
             if band:
-                regions += reading_regions(band, rtl, height, depth + 1)
+                regions += _band_regions(band, [columns[index] for index in group], rtl, height, depth)
             if spanner:
                 if regions and len(regions[-1]) == 1 and id(regions[-1][0]) in crossing_ids:
                     regions[-1] = regions[-1] + [spanner]   # consecutive crossing boxes read together
