@@ -334,7 +334,58 @@ const CONTROL_REQUEST_STATES = ["pause_requested", "paused", "cancel_requested",
 /** The documents of a completing run: retire obsolete rows, then mark the healthy ones completed. */
 function completeRunDocumentStatements(client: Sql<Record<string, unknown>>, runId: string, lexicalKey: boolean) {
   return [
-    client`select retire_replaced_pending_documents(${runId})`,
+    // `completeRun` keeps `project_runs.status = 'processing'` until after `completeRunDocuments`,
+    // whereas `retire_replaced_pending_documents` (`0076`) filters `r.status IN ('failed', 'completed')`.
+    // Retire any unflagged pending documents of THIS locked completing run whose canonical version
+    // already has a newer completed replacement (taking the same ordered canonical advisory locks).
+    client`
+      with pending_scopes as materialized (
+        select distinct d.org_id, d.project_id, d.canonical_id
+        from documents d
+        where d.run_id = ${runId}
+          and d.status in ('queued', 'processing')
+          and d.superseded_at is null
+          and d.canonical_id is not null
+          and d.org_id is not null
+        order by d.project_id, d.canonical_id, d.org_id
+      ),
+      locked_scopes as materialized (
+        select ps.org_id, ps.project_id, ps.canonical_id,
+               pg_advisory_xact_lock(hashtextextended(ps.project_id || ':' || ps.canonical_id, 0))
+        from pending_scopes ps
+      ),
+      replacements as (
+        select old.id, newer.id as replacement_id
+        from documents old
+        join locked_scopes ls
+          on ls.org_id = old.org_id
+         and ls.project_id = old.project_id
+         and ls.canonical_id = old.canonical_id
+        cross join lateral (
+          select candidate.id
+          from documents candidate
+          where candidate.org_id = old.org_id
+            and candidate.project_id = old.project_id
+            and candidate.canonical_id = old.canonical_id
+            and candidate.status = 'completed'
+            and (candidate.created_at, candidate.id) > (old.created_at, old.id)
+          order by candidate.created_at desc, candidate.id desc
+          limit 1
+        ) newer
+        where old.run_id = ${runId}
+          and old.status in ('queued', 'processing')
+          and old.superseded_at is null
+      )
+      update documents d
+      set status = 'cancelled',
+          superseded_at = now(),
+          superseded_by_document_id = replacements.replacement_id,
+          lexical_searchable_at = null,
+          ${lexicalKey ? client`lexical_index_key = null,` : client``}
+          updated_at = now()
+      from replacements
+      where d.id = replacements.id
+    `,
     // Legacy retries may already contain obsolete queued rows. They were not
     // hydrated or processed; retire them instead of declaring them completed.
     client`

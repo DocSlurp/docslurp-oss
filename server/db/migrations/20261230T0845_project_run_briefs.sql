@@ -4044,7 +4044,7 @@ BEGIN
                           OR coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(o.metadata->'pii'->'withheldArtifactUris') = 'array' THEN o.metadata->'pii'->'withheldArtifactUris' ELSE '[]'::jsonb END), 0) > 0
                         )
                         AND ((n.metadata->'pii') - 'withheldArtifactUris') IS NOT DISTINCT FROM ((o.metadata->'pii') - 'withheldArtifactUris')
-                        AND jsonb_typeof(n.metadata->'pii'->'withheldArtifactUris') = 'array'
+                        AND jsonb_typeof(n.metadata->'pii'->'withheldArtifactUris') IS NOT DISTINCT FROM 'array'
                         AND NOT EXISTS (
                           SELECT oe.val
                           FROM jsonb_array_elements(
@@ -4182,8 +4182,10 @@ BEGIN
     END IF;
 
     -- Worker roles cannot forge, backdate, or clear documents.superseded_at:
-    -- direct worker writes (`pg_trigger_depth() <= 1`) are limited strictly to retiring temporary
-    -- partial-backfill versions (`adoptBackfillDocuments`), never live full documents.
+    -- direct worker writes (`pg_trigger_depth() <= 1`) are limited strictly to:
+    -- (a) retiring temporary partial-backfill versions (`adoptBackfillDocuments`), or
+    -- (b) retiring queued/processing documents that have already been superseded by a newer
+    --     completed canonical replacement in the same org & project (`0076` / `completeRun`).
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
          SELECT o.id, o.superseded_at FROM old_rows o
@@ -4204,17 +4206,44 @@ BEGIN
           SELECT count(*)
           FROM old_rows o
           JOIN new_rows n ON n.id = o.id
+          LEFT JOIN LATERAL (
+            SELECT rep.id
+            FROM public.documents rep
+            WHERE rep.id = n.superseded_by_document_id
+              AND rep.org_id = o.org_id
+              AND rep.project_id = o.project_id
+              AND rep.canonical_id = o.canonical_id
+              AND rep.status = 'completed'
+              AND (rep.created_at, rep.id) > (o.created_at, o.id)
+            LIMIT 1
+          ) canonical_rep ON (
+            n.superseded_by_document_id IS NOT NULL
+            AND o.canonical_id IS NOT NULL
+            AND o.org_id IS NOT NULL
+          )
           WHERE o.superseded_at IS NULL
             AND n.superseded_at IS NOT NULL
             AND NOT (
               n.superseded_at >= now() - interval '5 minutes'
               AND n.superseded_at <= now() + interval '5 minutes'
-              AND n.canonical_id IS NULL
-              AND o.indexing_mode IS DISTINCT FROM 'full'
-              AND o.run_id IS NOT NULL
+              AND (
+                (
+                  n.canonical_id IS NULL
+                  AND o.indexing_mode IS DISTINCT FROM 'full'
+                  AND o.run_id IS NOT NULL
+                )
+                OR (
+                  o.status IN ('queued', 'processing')
+                  AND n.status = 'cancelled'
+                  AND o.canonical_id IS NOT NULL
+                  AND n.canonical_id IS NOT DISTINCT FROM o.canonical_id
+                  AND o.org_id IS NOT NULL
+                  AND canonical_rep.id IS NOT NULL
+                )
+              )
             )
         ) > 0 THEN
-          RAISE EXCEPTION 'worker role can directly set documents.superseded_at only when retiring a partial-backfill temporary document'
+          RAISE EXCEPTION 'worker role can directly set documents.superseded_at only when retiring a partial-backfill temporary document or a replaced pending canonical document'
             USING ERRCODE = '55000';
         END IF;
 
@@ -4225,6 +4254,7 @@ BEGIN
             JOIN new_rows n ON n.id = o.id
             WHERE o.superseded_at IS NULL
               AND n.superseded_at IS NOT NULL
+              AND n.canonical_id IS NULL
           )
           SELECT count(*)
           FROM retiring_runs rr

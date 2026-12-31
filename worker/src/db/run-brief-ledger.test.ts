@@ -6048,6 +6048,54 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           await replaySql`reset role`;
         }
         expect(repDeleted).toContain("u_rep/r_rep_explicit/summary-tree/d-rep-orphan/tree.json");
+
+        // R37 CI regression: under docslurp_worker, canonical replacement retirement (0076 / completeRun)
+        // succeeds for queued/processing documents with a genuine newer same-org/project/canonical
+        // completed replacement, while forged superseded_at on unreplaced or completed docs is rejected.
+        await replaySql`
+          insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, pipeline, monthly_reservation_cents)
+          values
+            ('r_canon_old', 'o_rep', 'u_rep', 'p_rep', 'upload', 'processing', 'index', '{}'::jsonb, 1),
+            ('r_canon_new', 'o_rep', 'u_rep', 'p_rep', 'upload', 'completed', 'completed', '{}'::jsonb, 1)
+        `;
+        await replaySql`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, canonical_id, created_at)
+          values
+            ('d_canon_pending', 'o_rep', 'u_rep', 'p_rep', 'r_canon_old', 'manifest.pdf', 'application/pdf', 'u_rep/r_canon_old/raw/manifest.pdf', 'processing', '/mvidia/manifest.pdf', '2026-01-01T00:00:00Z'),
+            ('d_canon_unreplaced', 'o_rep', 'u_rep', 'p_rep', 'r_canon_old', 'other.pdf', 'application/pdf', 'u_rep/r_canon_old/raw/other.pdf', 'processing', '/mvidia/other.pdf', '2026-01-01T00:00:00Z'),
+            ('d_canon_newer', 'o_rep', 'u_rep', 'p_rep', 'r_canon_new', 'manifest.pdf', 'application/pdf', 'u_rep/r_canon_new/raw/manifest.pdf', 'completed', '/mvidia/manifest.pdf', '2026-01-02T00:00:00Z')
+        `;
+        await replaySql`set role docslurp_worker`;
+        try {
+          // Forged retirement of an unreplaced pending doc or a completed doc must be rejected (55000).
+          await expect(
+            replaySql`
+              update documents
+              set status = 'cancelled', superseded_at = now(), superseded_by_document_id = 'd_canon_newer'
+              where id = 'd_canon_unreplaced'
+            `,
+          ).rejects.toMatchObject({ code: "55000" });
+          await expect(
+            replaySql`
+              update documents
+              set status = 'cancelled', superseded_at = now(), superseded_by_document_id = 'd_canon_newer'
+              where id = 'd_canon_newer'
+            `,
+          ).rejects.toMatchObject({ code: "55000" });
+          // Genuine canonical replacement retirement (as executed by completeRun / 0076) succeeds.
+          await replaySql`
+            update documents
+            set status = 'cancelled', superseded_at = now(), superseded_by_document_id = 'd_canon_newer',
+                lexical_searchable_at = null, updated_at = now()
+            where id = 'd_canon_pending'
+          `;
+        } finally {
+          await replaySql`reset role`;
+        }
+        const [retiredCanon] = await replaySql<{ status: string; superseded_by_document_id: string | null }[]>`
+          select status, superseded_by_document_id from documents where id = 'd_canon_pending'
+        `;
+        expect(retiredCanon).toEqual({ status: "cancelled", superseded_by_document_id: "d_canon_newer" });
       } finally {
         await replaySql.end({ timeout: 5 });
         await replayServer.stop();

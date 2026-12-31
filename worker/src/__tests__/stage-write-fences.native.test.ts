@@ -98,7 +98,7 @@ describe.skipIf(!url)("stage-write fences", () => {
         await pg`delete from document_artifact_refs where document_id = ${doc}`;
         const state = await load();
         await store.startDocumentStage(state, doc, "extract-markdown");
-        const uri = `s3://b/fence/${op}.md`;
+        const uri = `s3://b/fence-u1/fence/${op}.md`;
         const holder = await pg.reserve();
         try {
           await holder`begin`;
@@ -143,8 +143,8 @@ describe.skipIf(!url)("stage-write fences", () => {
   }, 30_000);
 
   it("a delayed attempt of the same execution on a live run overwrites, fails and reopens nothing (R18 HIGH-2)", async () => {
-    const v1 = "s3://b/fence/extract-v1-unredacted.md";
-    const v2 = "s3://b/fence/extract-v2-redacted.md";
+    const v1 = "s3://b/fence-u1/fence/extract-v1-unredacted.md";
+    const v2 = "s3://b/fence-u1/fence/extract-v2-redacted.md";
     // Attempt 1 starts and stalls; Temporal retries the activity (same generation): attempt 2 starts, completes the
     // extraction (redacted) and the PII scan.
     const attempt1 = await load();
@@ -209,7 +209,7 @@ describe.skipIf(!url)("stage-write fences", () => {
     const none = await loadRunState(store, run, { hydrate: true });
     expect(none.executionGeneration).toBeUndefined();
     expect(await outcome(() => store.startDocumentStage(none, doc, "extract-markdown"))).toBe("stale");
-    none.artifactLedger.record(`${doc}:page-1`, "s3://b/fence/page-1.png");
+    none.artifactLedger.record(`${doc}:page-1`, "s3://b/fence-u1/fence/page-1.png");
     await store.updateProgress(none).catch(() => undefined);
     expect(await refs()).toEqual([]);
     expect((await pg<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = ${run}`)[0]!.artifacts).toEqual({});
@@ -217,27 +217,27 @@ describe.skipIf(!url)("stage-write fences", () => {
     const adopted = await loadRunState(store, run, { hydrate: true, adoptCurrentExecution: true });
     expect(adopted.executionGeneration).toBeNull();
     await store.startDocumentStage(adopted, doc, "extract-markdown");
-    await store.completeDocumentStage(adopted, doc, "extract-markdown", "s3://b/fence/adopted.md", {});
-    expect(await refs()).toEqual([{ uri: "s3://b/fence/adopted.md", active: true }]);
+    await store.completeDocumentStage(adopted, doc, "extract-markdown", "s3://b/fence-u1/fence/adopted.md", {});
+    expect(await refs()).toEqual([{ uri: "s3://b/fence-u1/fence/adopted.md", active: true }]);
   }, 30_000);
 
   it("a refused start writes no file slot (R18 LOW-2)", async () => {
     await pg`update project_runs set status = 'queued', control_state = 'paused' where id = ${run}`;
     const state = WorkflowState.create(await store.loadRun(run), []);
     state.executionGeneration = "g";
-    state.artifactLedger.record(`${doc}:page-1`, "s3://b/fence/init-page-1.png");
+    state.artifactLedger.record(`${doc}:page-1`, "s3://b/fence-u1/fence/init-page-1.png");
     expect(await outcome(() => store.updateProgress(state, { executionGeneration: "g" }))).toBe("stale");
     expect(await refs()).toEqual([]);
     expect((await pg<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = ${run}`)[0]!.artifacts).toEqual({});
     // Startable again: the same start writes its slot and records it.
     await pg`update project_runs set control_state = null where id = ${run}`;
     await store.updateProgress(state, { executionGeneration: "g" });
-    expect(await refs()).toEqual([{ uri: "s3://b/fence/init-page-1.png", active: true }]);
+    expect(await refs()).toEqual([{ uri: "s3://b/fence-u1/fence/init-page-1.png", active: true }]);
   }, 30_000);
 
   describe("figures", () => {
     const asset = "p1.1";
-    const storageKey = `u/${run}/doppler/${doc}/images/page-0001/image-001.png`;
+    const storageKey = `fence-u1/${run}/doppler/${doc}/images/page-0001/image-001.png`;
     const slot = `${doc}:doppler-figure:${asset}`;
     const figureUri = `s3://b/${storageKey}`;
     const auditDoc = async (): Promise<AuditDoc> => {
@@ -259,7 +259,7 @@ describe.skipIf(!url)("stage-write fences", () => {
           10, ${"a".repeat(64)}, 10, 10, ${asset}, ${storageKey}, 'stored')`;
       await pg`select write_run_artifacts(${run}, ${pg.json({ [slot]: figureUri })}::jsonb, false, true, 'g')`;
       await pg`insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, artifact_uri, updated_at)
-        values (${run}, ${doc}, 'extract-markdown', 'completed', 1, 's3://b/fence/figures.md', now())`;
+        values (${run}, ${doc}, 'extract-markdown', 'completed', 1, 's3://b/fence-u1/fence/figures.md', now())`;
     });
 
     it("closing an expired document never deadlocks with its deletion (R18 MED-1)", async () => {
