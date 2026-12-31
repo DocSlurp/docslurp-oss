@@ -70,10 +70,10 @@ describe.skipIf(!url)("stage attempt fences", () => {
   });
 
   it("a delayed attempt's checkpoint never puts its document files back over a later attempt's (R19 HIGH-1)", async () => {
-    const v1 = "s3://b/fence19/extract-v1-unredacted.md";
-    const ev1 = "s3://b/fence19/evidence-v1-unredacted.json";
-    const v2 = "s3://b/fence19/extract-v2-redacted.md";
-    const ev2 = "s3://b/fence19/evidence-v2-redacted.json";
+    const v1 = "s3://b/fence19-u1/fence19/extract-v1-unredacted.md";
+    const ev1 = "s3://b/fence19-u1/fence19/evidence-v1-unredacted.json";
+    const v2 = "s3://b/fence19-u1/fence19/extract-v2-redacted.md";
+    const ev2 = "s3://b/fence19-u1/fence19/evidence-v2-redacted.json";
     // Attempt 1 starts the extraction, records its (unredacted) files in its ledger, and stalls.
     const attempt1 = await inActivity("extract", 1, async () => {
       const state = await load();
@@ -113,14 +113,14 @@ describe.skipIf(!url)("stage attempt fences", () => {
     await inActivity("extract", 1, async () => {
       const state = await load();
       await store.startDocumentStage(state, doc, "extract-markdown");
-      state.artifactLedger.record(`${doc}:page-1`, "s3://b/fence19/page-1.png");
+      state.artifactLedger.record(`${doc}:page-1`, "s3://b/fence19-u1/fence19/page-1.png");
       // Mid-stage (still processing) and after completion.
       await store.updateProgress(state);
-      await store.completeDocumentStage(state, doc, "extract-markdown", "s3://b/fence19/live.md", {});
-      state.artifactLedger.record(`${doc}:markdown`, "s3://b/fence19/live.md");
+      await store.completeDocumentStage(state, doc, "extract-markdown", "s3://b/fence19-u1/fence19/live.md", {});
+      state.artifactLedger.record(`${doc}:markdown`, "s3://b/fence19-u1/fence19/live.md");
       await store.updateProgress(state);
     });
-    expect(await runArtifacts()).toMatchObject({ [`${doc}:page-1`]: "s3://b/fence19/page-1.png", [`${doc}:markdown`]: "s3://b/fence19/live.md" });
+    expect(await runArtifacts()).toMatchObject({ [`${doc}:page-1`]: "s3://b/fence19-u1/fence19/page-1.png", [`${doc}:markdown`]: "s3://b/fence19-u1/fence19/live.md" });
   }, 30_000);
 
   it("a delayed earlier attempt cannot take a stage over from the live retry; a later attempt or another activity can (R19 MED-3)", async () => {
@@ -138,7 +138,7 @@ describe.skipIf(!url)("stage attempt fences", () => {
     // The delayed attempt 1 starting again (a new document loop of its own) takes nothing.
     expect(await inActivity("stage-a", 1, () => outcome(async () => store.startDocumentStage(await load(), doc, "extract-markdown")))).toBe("stale");
     expect(await inActivity("stage-a", 1, () => outcome(() => store.startDocumentStage(crashed, doc, "extract-markdown")))).toBe("stale");
-    expect(await outcome(() => store.completeDocumentStage(live, doc, "extract-markdown", "s3://b/fence19/live.md", {}))).toBe("wrote");
+    expect(await outcome(() => store.completeDocumentStage(live, doc, "extract-markdown", "s3://b/fence19-u1/fence19/live.md", {}))).toBe("wrote");
 
     // Another activity scheduled later (a later pass of the stage, the next workflow run) takes over a row an earlier one
     // left processing.
@@ -155,7 +155,7 @@ describe.skipIf(!url)("stage attempt fences", () => {
     await store.startDocumentStage(state, doc, "extract-markdown");
     // closeExpired (or a reset) removed the stage row meanwhile.
     await pg`delete from document_run_stage_states where run_id = ${run} and document_id = ${doc}`;
-    expect(await outcome(() => store.failDocumentStage(state, doc, "extract-markdown", "late partial", "s3://b/fence19/partial.md"))).toBe("stale");
+    expect(await outcome(() => store.failDocumentStage(state, doc, "extract-markdown", "late partial", "s3://b/fence19-u1/fence19/partial.md"))).toBe("stale");
     expect(await pg`select 1 from document_run_stage_states where run_id = ${run}`).toEqual([]);
     expect(await refs()).toEqual([]);
     expect((await pg`select status from documents where id = ${doc}`)[0]).toEqual({ status: "processing" });
@@ -259,7 +259,7 @@ describe.skipIf(!url)("stage attempt fences", () => {
         await holder`begin`;
         if (end === "run") await holder`update project_runs set status = 'aborted' where id = ${run}`;
         else await holder`update documents set status = 'cancelled' where id = ${doc}`;
-        const written = outcome(() => store.completeDocumentStage(state, doc, "extract-markdown", `s3://b/fence19/${end}.md`, {}));
+        const written = outcome(() => store.completeDocumentStage(state, doc, "extract-markdown", `s3://b/fence19-u1/fence19/${end}.md`, {}));
         expect(await waitingOr(written)).toBe("waiting");
         await holder`commit`;
         expect(await written).toBe("stale");
@@ -273,7 +273,7 @@ describe.skipIf(!url)("stage attempt fences", () => {
 
   it("a figure slot repair racing a rotation reads the generation under its lock (R19 LOW-2)", async () => {
     const asset = "p1.1";
-    const storageKey = `u/${run}/doppler/${doc}/images/page-0001/image-001.png`;
+    const storageKey = `fence19-u1/${run}/doppler/${doc}/images/page-0001/image-001.png`;
     await pg`update documents set status = 'completed' where id = ${doc}`;
     await pg`insert into document_extraction_levels (document_id, org_id, project_id, run_id, images_status, assets_current, updated_at)
       values (${doc}, ${org}, ${project}, ${run}, 'partial', true, now())`;

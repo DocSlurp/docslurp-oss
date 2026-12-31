@@ -89,7 +89,7 @@ it("keeps 250-DPI demand while an admitted 120-DPI export finishes", async () =>
     });
   mocks.render.mockImplementation(async ({ dpi }: { dpi: number }) => {
     await (dpi === 120 ? lowBarrier : highBarrier);
-    return [{ artifactUri: `s3://page-${dpi}`, cacheHit: false }];
+    return [{ artifactUri: `s3://b/u/run/pages/page-${dpi}`, cacheHit: false }];
   });
   const low = renderDocumentPage(deps(), {
     documentId: "doc",
@@ -118,13 +118,13 @@ it("keeps 250-DPI demand while an admitted 120-DPI export finishes", async () =>
   expect(await sql`select dpi from document_page_renders`).toEqual([]);
   const [run] = await sql`select artifacts from project_runs where id='run'`;
   expect(run!.artifacts).toEqual({
-    "doc:raster-v3-export-120dpi-page-1": "s3://page-120",
-    "doc:raster-v3-export-250dpi-page-1": "s3://page-250",
+    "doc:raster-v3-export-120dpi-page-1": "s3://b/u/run/pages/page-120",
+    "doc:raster-v3-export-250dpi-page-1": "s3://b/u/run/pages/page-250",
   });
 });
 it("clears a repeatedly renewed same-DPI demand when matching cached pixels already exist", async () => {
   await sql`delete from document_page_renders`;
-  await sql`update project_runs set artifacts=${sql.json({ "doc:raster-v3-export-250dpi-page-1": "s3://page-250" })}::jsonb where id='run'`;
+  await sql`update project_runs set artifacts=${sql.json({ "doc:raster-v3-export-250dpi-page-1": "s3://b/u/run/pages/page-250" })}::jsonb where id='run'`;
   for (let attempt = 0; attempt < 3; attempt++) {
     await sql`insert into document_page_renders(document_id,run_id,page_number,org_id,project_id,quality,dpi,expires_at) values('doc','run',1,'o','w','export',250,now()+interval '10 minutes') on conflict(document_id,run_id,page_number,quality,dpi) do update set expires_at=excluded.expires_at`;
   }
