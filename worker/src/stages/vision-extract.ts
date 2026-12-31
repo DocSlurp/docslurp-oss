@@ -17,6 +17,7 @@ import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
 import { dopplerFurnitureByteBudget, dopplerFurnitureJsonl, parseDopplerFurniture } from "../lib/doppler-furniture.js";
 import { dopplerPageFactsByteBudget, parseDopplerPageFacts, type DopplerPageFactsDocument } from "../lib/doppler-page-facts.js";
+import { legibleRenderEnabled, legibleRenderPlan, selectLegibleTargets } from "../lib/legible-render.js";
 import { furnitureKey, MAX_FURNITURE_CONTEXT_LINES_PER_PAGE } from "../lib/page-furniture-context.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { furnitureBudgetByPage, furnitureBudgetTotal, mergeSplitFurniture, pageFurnitureSplitEnabled, splitPageFurniture } from "../lib/page-furniture-split.js";
@@ -468,6 +469,8 @@ const TASK_READ_BUDGETS = new Map<string, Promise<Map<number, "encoding-read" | 
 const recordedVisionErrors = new WeakSet<object>();
 
 const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages: new Set() };
+/** Documents whose legibility plan one process remembers (each plan is at most a few thousand numbers). */
+const LEGIBLE_PLAN_MEMO_MAX = 64;
 
 /** Fits an uploaded image for its compact table read inside the read (after admission); the caller removes the file. */
 type BoundImage = (gate: import("../lib/vision-attempt-guard.js").VisionCallGate) => Promise<{ imagePath: string; mimeType: string; release: () => Promise<void> }>;
@@ -1723,6 +1726,42 @@ export class VisionExtractStage implements Stage {
     return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true, atomicTableRun, tableDescription } : outcome;
   }
 
+  /** Legibility plans (lib/legible-render.ts) by the stored page facts they were computed from; a few entries per document. */
+  private readonly legiblePlans = new Map<string, Promise<Map<number, number> | null>>();
+
+  /**
+   * The pages of `pages` whose text needs a larger render than the default to be legible, with the long edge to render each
+   * at (lib/legible-render.ts). The plan covers the whole document and is computed once per process from its stored page
+   * facts: a page task that renders one page does not read the facts again. The facts' key names the run and the document,
+   * so a plan is never shared across organizations. No facts, or facts that cannot be read: every page keeps its default.
+   */
+  private async legibleRenderTargetsFor(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    pages: readonly number[],
+    maxLongEdgePx: number | undefined,
+  ): Promise<Map<number, number> | undefined> {
+    if (!legibleRenderEnabled() || pages.length === 0) return undefined;
+    const uri = state.artifactLedger.readDocument(document.id, DOPPLER_PAGE_FACTS_SLOT);
+    if (!uri) return undefined;
+    const memoKey = `${uri}\0${maxLongEdgePx ?? ""}`;
+    let plan = this.legiblePlans.get(memoKey);
+    if (!plan) {
+      plan = this.loadDopplerPageFacts(state, document).then((facts) => facts ? legibleRenderPlan(facts, { ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}) }) : null);
+      this.legiblePlans.set(memoKey, plan);
+      while (this.legiblePlans.size > LEGIBLE_PLAN_MEMO_MAX) this.legiblePlans.delete(this.legiblePlans.keys().next().value!);
+      // Unreadable facts are not remembered: the next call tries again.
+      const forget = () => { if (this.legiblePlans.get(memoKey) === plan) this.legiblePlans.delete(memoKey); };
+      void plan.then((value) => { if (value === null) forget(); }, forget);
+    }
+    const targets = selectLegibleTargets(await plan ?? new Map(), pages);
+    if (targets) {
+      console.log(`[vision-extract] document=${document.id} legible-render pages=${targets.size} ` +
+        `edges=${[...targets].slice(0, 8).map(([page, edge]) => `${page}:${edge}`).join(",")}${targets.size > 8 ? ",..." : ""}`);
+    }
+    return targets;
+  }
+
   /** Validated Doppler page facts persisted by extract-markdown, strictly scoped to this document's Doppler folder. */
   private async loadDopplerPageFacts(
     state: WorkflowState,
@@ -2947,6 +2986,11 @@ export class VisionExtractStage implements Stage {
     // downscale provider's VM: the worker never decodes it (lib/raster-fit.ts).
     const rasterUpload = !sniffedPdf(document);
     const maxLongEdgePx = rasterUpload ? rasterUploadLongEdge(visionRenderLongEdge(vision)) : visionRenderLongEdge(vision);
+    // Dense fine print and small-format scans are rendered larger so the reader can resolve their text (lib/legible-render.ts).
+    // Only page transcription: a caption read sizes its own image, and an ink-checked page keeps the render its blank check
+    // was calibrated on.
+    const targetLongEdgeByPage = rasterUpload || variant ? undefined
+      : await this.legibleRenderTargetsFor(state, document, missing.filter((page) => !hints.inkCheckPages.has(page)), maxLongEdgePx);
     // A run whose vision requests are already refused (cached state: the run's sticky stop) buys no eager
     // fit: the upload is stored as it is, and the send refuses it before any fit (tools/vision-runtime.ts).
     const fitAllowed = rasterUpload && !visionGuardFor(state).knownDenial();
@@ -2964,6 +3008,7 @@ export class VisionExtractStage implements Stage {
         runId: state.run.id,
         pageNumbers: missing,
         ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
+        ...(targetLongEdgeByPage ? { targetLongEdgeByPage } : {}),
         ...(fitAllowed ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
           ...event, metadata: { ...event.metadata, documentId: document.id, stage: this.name, operation: "image-downscale", pageNumber: 1 } }) } } : {}),
         signal,

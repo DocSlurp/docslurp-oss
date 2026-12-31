@@ -1041,9 +1041,9 @@ export class PdfRasterCache {
         ...(!isPdf && boundToEdge && fit ? { longEdgeBoundPx: fitEdge } : {}),
         mimeType: webpEffort && key.endsWith(".png") ? "image/png" : outputMimeType,
         engine: isPdf ? engineName : undefined,
-        // A long-edge cap lowers each page's DPI from its own size: the requested DPI would mis-scale coordinates, so a
-        // capped render reports none.
-        dpi: isPdf && maxLongEdgePx === undefined ? dpi : undefined,
+        // A long-edge cap lowers each page's DPI from its own size, and a per-page target raises it: the requested DPI
+        // would mis-scale coordinates, so such a render reports none.
+        dpi: isPdf && maxLongEdgePx === undefined && validTargetLongEdge(pageNumber) === undefined ? dpi : undefined,
       };
     }));
   }
