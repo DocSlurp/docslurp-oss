@@ -1880,35 +1880,13 @@ async function removeDocumentSummaryTree(
   for (const space of Array.isArray(payload.spaces) ? payload.spaces : []) {
     addSpace((space as { embeddingModel?: unknown } | null)?.embeddingModel, (space as { dimension?: unknown } | null)?.dimension);
   }
-  const roots = new Set<string>();
+  const queuedRoots = new Set<string>();
   for (const root of Array.isArray(payload.artifactRoots) ? payload.artifactRoots : []) {
     const safe = safeSummaryTreeArtifactRoot(root, documentId);
     if (!safe) throw new Error(`Refusing unsafe summary tree artifact folder: ${row.target}`);
-    roots.add(safe);
+    queuedRoots.add(safe);
   }
-  if (roots.size > 0) {
-    const rootKeys = [...roots].map((root) => `${root}/x`);
-    const foreignRoots = await findForeignOwnedCleanupKeys(
-      client,
-      rootKeys.map((key) => ({ key, orgId })),
-    );
-    if (foreignRoots.size > 0) {
-      throw new Error(`Refusing cross-organization summary tree artifact folder: ${row.target}`);
-    }
-    if (row.prefix_authorized !== true) {
-      const [auth] = await client<{ all_verified: boolean }[]>`
-        select not exists (
-          select 1
-          from unnest(${client.array(rootKeys)}::text[]) as rk(key)
-          where not coalesce(public.docslurp_storage_key_owned_by_org(rk.key, ${orgId}, null, null, null), false)
-             or not public.docslurp_root_belongs_to_org(split_part(rk.key, '/', 1), ${orgId})
-        ) as all_verified
-      `;
-      if (!auth?.all_verified) {
-        throw new Error(`Refusing unverified summary tree artifact folder: ${row.target}`);
-      }
-    }
-  }
+  const derivedRoots = new Set<string>();
   if (doc) {
     for (const space of await client<{ embedding_model: string; dimension: number }[]>`
       select embedding_model, dimension from vector_indexes where document_id = ${documentId} and backend = 'lancedb'
@@ -1925,7 +1903,35 @@ async function removeDocumentSummaryTree(
       where d.id = ${documentId}
     `) {
       const safe = safeSummaryTreeArtifactRoot(stage.root, documentId);
-      if (safe) roots.add(safe);
+      if (safe && !queuedRoots.has(safe)) derivedRoots.add(safe);
+    }
+  }
+  const roots = new Set<string>([...queuedRoots, ...derivedRoots]);
+  if (roots.size > 0) {
+    const rootKeys = [...roots].map((root) => `${root}/x`);
+    const foreignRoots = await findForeignOwnedCleanupKeys(
+      client,
+      rootKeys.map((key) => ({ key, orgId })),
+    );
+    if (foreignRoots.size > 0) {
+      throw new Error(`Refusing cross-organization summary tree artifact folder: ${row.target}`);
+    }
+    // Every root added outside the durably-verified payload always requires live affirmative
+    // ownership verification; queued payload roots require it whenever `prefix_authorized !== true`.
+    const rootsNeedingLiveAuth = row.prefix_authorized === true ? [...derivedRoots] : [...roots];
+    if (rootsNeedingLiveAuth.length > 0) {
+      const unverifiedKeys = rootsNeedingLiveAuth.map((root) => `${root}/x`);
+      const [auth] = await client<{ all_verified: boolean }[]>`
+        select not exists (
+          select 1
+          from unnest(${client.array(unverifiedKeys)}::text[]) as rk(key)
+          where not coalesce(public.docslurp_storage_key_owned_by_org(rk.key, ${orgId}, null, null, null), false)
+             or not public.docslurp_root_belongs_to_org(split_part(rk.key, '/', 1), ${orgId})
+        ) as all_verified
+      `;
+      if (!auth?.all_verified) {
+        throw new Error(`Refusing unverified summary tree artifact folder: ${row.target}`);
+      }
     }
   }
 

@@ -36,7 +36,7 @@ import {
   purgeSupersededDocuments,
 } from "./superseded-purge.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
-import { enqueueSummaryTreeCleanup, watchSummaryTreeArtifact } from "../summary-tree/state-store.js";
+import { enqueueSummaryTreeCleanup, watchSummaryTreeArtifact, withdrawSummaryTreeForPii } from "../summary-tree/state-store.js";
 import { applyMigration, createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
@@ -4528,95 +4528,267 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`delete from storage_cleanup_queue where target = 'o27_del|p27_del|d27_del|artifact-watch'`;
     await sql`delete from "user" where id = 'u27_del'`;
 
-    //     - Security R26 B1 & Adversarial R26-B3: Unresolved / foreign org-ID-rooted / invited-member owner-seeded rows
-    //       with absent documents fail closed at drain time with ZERO S3 deletions.
+    //     - Security R26 B1, R27 B1/B2 & Adversarial R26-B3:
+    //       * Foreign AND unresolved rows tested independently on all 3 paths (doppler_folder, summary_tree_document, artifactWatch)
+    //         using valid hyphenated SAFE_DOCUMENT_IDs, verifying 0 listKeys & 0 deleteKeys calls and exact per-row last_error.
+    //       * Live document with a separately derived unresolved root (outside durably-authorized payload) fails closed with 0 S3 callbacks.
     await sql`
       insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
       values
-        ('doppler_folder', 'o1', 'o2/r27_gone/doppler/d27_gone/', '{"documentId":"d27_gone"}'::jsonb, 'doppler_superseded', now()),
-        ('doppler_folder', 'o1', 'mystery_root/r27_gone/doppler/d27_unres/', '{"documentId":"d27_unres"}'::jsonb, 'doppler_superseded', now()),
-        ('summary_tree_document', 'o1', 'o1|p1|d27_gone_st', '{"projectId":"p1","documentId":"d27_gone_st","artifactRoots":["o2/r27_gone/summary-tree/d27_gone_st"]}'::jsonb, 'document_gone', now()),
-        ('summary_tree_document', 'o1', 'o1|p1|d27_gone_w|artifact-watch', '{"projectId":"p1","documentId":"d27_gone_w","artifactWatch":true,"artifactRoots":["mystery_root/r27_gone/summary-tree/d27_gone_w"]}'::jsonb, 'summary_tree_artifact_watch', now())
+        ('doppler_folder', 'o1', 'o2/r27-gone/doppler/d27-gone/', '{"documentId":"d27-gone"}'::jsonb, 'doppler_superseded', now()),
+        ('doppler_folder', 'o1', 'mystery-root/r27-gone/doppler/d27-unres/', '{"documentId":"d27-unres"}'::jsonb, 'doppler_superseded', now()),
+        ('summary_tree_document', 'o1', 'o1|p1|d27-gone-st-f', '{"projectId":"p1","documentId":"d27-gone-st-f","artifactRoots":["o2/r27-gone/summary-tree/d27-gone-st-f"]}'::jsonb, 'document_gone', now()),
+        ('summary_tree_document', 'o1', 'o1|p1|d27-gone-st-u', '{"projectId":"p1","documentId":"d27-gone-st-u","artifactRoots":["mystery-root/r27-gone/summary-tree/d27-gone-st-u"]}'::jsonb, 'document_gone', now()),
+        ('summary_tree_document', 'o1', 'o1|p1|d27-gone-w-f|artifact-watch', '{"projectId":"p1","documentId":"d27-gone-w-f","artifactWatch":true,"artifactRoots":["o2/r27-gone/summary-tree/d27-gone-w-f"]}'::jsonb, 'summary_tree_artifact_watch', now()),
+        ('summary_tree_document', 'o1', 'o1|p1|d27-gone-w-u|artifact-watch', '{"projectId":"p1","documentId":"d27-gone-w-u","artifactWatch":true,"artifactRoots":["mystery-root/r27-gone/summary-tree/d27-gone-w-u"]}'::jsonb, 'summary_tree_artifact_watch', now())
     `;
-    const r27UnverDeleted: string[] = [];
+    let r27ListCalls = 0;
+    let r27DeleteCalls = 0;
     await sql`set role docslurp_worker`;
     try {
       const unverRes = await drainStorageCleanupQueue(
         sql as never,
         {
           bucket: "b",
-          listKeys: async ({ prefix }) => ({ keys: [`${prefix}secret.bin`] }),
-          deleteKeys: async (keys) => { r27UnverDeleted.push(...keys); },
+          listKeys: async ({ prefix }) => {
+            r27ListCalls += 1;
+            return { keys: [`${prefix}secret.bin`] };
+          },
+          deleteKeys: async () => {
+            r27DeleteCalls += 1;
+          },
         },
         { graceSeconds: 0, batchSize: 10, deleteSources: true, lancedbRoot: "/tmp/lancedb" },
       );
-      expect(unverRes.failed).toBe(4);
+      expect(unverRes.failed).toBe(6);
       expect(unverRes.purged).toBe(0);
     } finally {
       await sql`reset role`;
     }
-    expect(r27UnverDeleted).toEqual([]);
+    expect(r27ListCalls).toBe(0);
+    expect(r27DeleteCalls).toBe(0);
+    const r27ErrRows = await sql<{ target: string; last_error: string | null }[]>`
+      select target, last_error from storage_cleanup_queue
+      where target in (
+        'o2/r27-gone/doppler/d27-gone/',
+        'mystery-root/r27-gone/doppler/d27-unres/',
+        'o1|p1|d27-gone-st-f',
+        'o1|p1|d27-gone-st-u',
+        'o1|p1|d27-gone-w-f|artifact-watch',
+        'o1|p1|d27-gone-w-u|artifact-watch'
+      )
+      order by target asc
+    `;
+    const r27ErrByTarget = new Map(r27ErrRows.map((r) => [r.target, r.last_error ?? ""]));
+    expect(r27ErrByTarget.get("o2/r27-gone/doppler/d27-gone/")).toContain("Refusing cross-organization figure folder");
+    expect(r27ErrByTarget.get("mystery-root/r27-gone/doppler/d27-unres/")).toContain("Refusing unverified figure folder");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-st-f")).toContain("Refusing cross-organization summary tree artifact folder");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-st-u")).toContain("Refusing unverified summary tree artifact folder");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-w-f|artifact-watch")).toContain("Refusing cross-organization summary tree artifact watch roots");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-w-u|artifact-watch")).toContain("Refusing unverified summary tree artifact watch roots");
     await sql`
       delete from storage_cleanup_queue
       where target in (
-        'o2/r27_gone/doppler/d27_gone/',
-        'mystery_root/r27_gone/doppler/d27_unres/',
-        'o1|p1|d27_gone_st',
-        'o1|p1|d27_gone_w|artifact-watch'
+        'o2/r27-gone/doppler/d27-gone/',
+        'mystery-root/r27-gone/doppler/d27-unres/',
+        'o1|p1|d27-gone-st-f',
+        'o1|p1|d27-gone-st-u',
+        'o1|p1|d27-gone-w-f|artifact-watch',
+        'o1|p1|d27-gone-w-u|artifact-watch'
       )
     `;
 
-    //     - Adversarial R26-B1 & R26-B2:
-    //       * Worker cannot bounce completed -> pii_blocked on run without piiPolicy.enabled,
-    //       * Worker cannot reopen completed pii-detect stage or complete doc while pii-detect is processing,
-    //       * Worker cannot raise summary_tree_document generation against live ready tree, inject generation: 0,
-    //         or append malformed-format artifactRoots.
+    //     - Security R27 B1: live document with durably-authorized empty payload whose derived root is unresolved -> 0 S3 callbacks.
     await sql`
-      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation, pipeline, monthly_reservation_cents)
-      values ('r27_pii_act', 'o2', 'u2', 'p2', 'ingest', 'processing', 'pii-detect', 'gen-27-pii', '{"piiPolicy":{"enabled":true}}'::jsonb, 100)
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, extract_id, storage_prefix, monthly_reservation_cents)
+      values ('r28-der', 'o1', 'u1', 'p1', 'ingest', 'completed', 'completed', 'ext_0123456789abcdef0123456789abcdef', 'extracts/o1/ext_0123456789abcdef0123456789abcdef', 100)
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d28-live-der', 'o1', 'u1', 'p1', 'r28-der', 'der.pdf', 'application/pdf', 'extracts/o1/ext_0123456789abcdef0123456789abcdef/raw/der.pdf', 'completed', 1)
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+      values ('summary_tree_document', 'o1', 'o1|p1|d28-live-der', '{"projectId":"p1","documentId":"d28-live-der","artifactRoots":[]}'::jsonb, 'pii_withheld', now())
+    `;
+    let r28DerListCalls = 0;
+    let r28DerDeleteCalls = 0;
+    await sql`set role docslurp_worker`;
+    try {
+      const derRes = await drainStorageCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async ({ prefix }) => {
+            r28DerListCalls += 1;
+            return { keys: [`${prefix}tree.json`] };
+          },
+          deleteKeys: async () => {
+            r28DerDeleteCalls += 1;
+          },
+        },
+        { graceSeconds: 0, batchSize: 1, deleteSources: true, lancedbRoot: "/tmp/lancedb" },
+      );
+      expect(derRes).toMatchObject({ failed: 1, purged: 0 });
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r28DerListCalls).toBe(0);
+    expect(r28DerDeleteCalls).toBe(0);
+    const [r28DerRow] = await sql<{ prefix_authorized: boolean; last_error: string | null }[]>`
+      select prefix_authorized, last_error from storage_cleanup_queue where target = 'o1|p1|d28-live-der'
+    `;
+    expect(r28DerRow?.prefix_authorized).toBe(true);
+    expect(r28DerRow?.last_error ?? "").toContain("Refusing unverified summary tree artifact folder");
+    await sql`delete from storage_cleanup_queue where target = 'o1|p1|d28-live-der'`;
+    await sql`delete from documents where id = 'd28-live-der'`;
+    await sql`delete from document_cleanup_queue where document_id = 'd28-live-der'`;
+    await sql`delete from project_runs where id = 'r28-der'`;
+    await sql`delete from storage_cleanup_queue where target = 'extracts/o1/ext_0123456789abcdef0123456789abcdef/'`;
+
+    //     - Security R27 stale-lease rejection on previously committed terminal run & UPDATE into pii-detect processing with policy disabled:
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, lease_expires_at, monthly_reservation_cents)
+      values ('r28-stale-term', 'o1', 'u1', 'p1', 'ingest', 'completed', 'completed', now() + interval '5 minutes', 100)
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d28-stale-term', 'o1', 'u1', 'p1', 'r28-stale-term', 'stale.pdf', 'application/pdf', 'u1/r28-stale-term/raw/stale.pdf', 'processing', 1)
+    `;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts)
+      values ('r_done', 'd_done', 'pii-detect', 'pending', 0)
+      on conflict (run_id, document_id, stage_name) do update set status = 'pending', attempts = 0
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Previously committed terminal run with stale non-null lease: worker cannot complete doc even after touching run row.
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'completed' where id = 'd28-stale-term'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await tx`update project_runs set lease_expires_at = now() + interval '5 minutes' where id = 'r28-stale-term'`;
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'completed' where id = 'd28-stale-term'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // UPDATE into pii-detect processing on a piiPolicy-disabled run is refused:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_run_stage_states
+          set status = 'processing', attempts = 1
+          where run_id = 'r_done' and document_id = 'd_done' and stage_name = 'pii-detect'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    const [r28StaleLease] = await sql<{ lease_expires_at: string | null }[]>`
+      select lease_expires_at from project_runs where id = 'r28-stale-term'
+    `;
+    expect(r28StaleLease?.lease_expires_at).toBeNull();
+    await sql`delete from document_run_stage_states where run_id = 'r_done' and document_id = 'd_done' and stage_name = 'pii-detect'`;
+    await sql`delete from documents where id = 'd28-stale-term'`;
+    await sql`delete from document_cleanup_queue where document_id = 'd28-stale-term'`;
+    await sql`delete from project_runs where id = 'r28-stale-term'`;
+    await sql`delete from storage_cleanup_queue where target = 'u1/r28-stale-term/'`;
+
+    //     - Adversarial R26-B1 & R26-B2 + Architect R27 HIGH 1/2 + Perf R27 EXCEPT removal guard:
+    //       * Worker cannot bounce completed -> pii_blocked on run without piiPolicy.enabled,
+    //       * Worker CAN reopen completed pii-detect for fenced changed-Markdown rescan on active processing doc,
+    //         while completed / pii_blocked docs and obsolete reopenTokens remain refused,
+    //       * Legacy 0169 generation-less summary_tree_document row succeeds under real withdrawSummaryTreeForPii
+    //         and stays generation-less (unconditional erasure preserved); shrinking artifactRoots/spaces throws 55000.
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation, lease_expires_at, pipeline, monthly_reservation_cents)
+      values ('r27_pii_act', 'o2', 'u2', 'p2', 'ingest', 'processing', 'pii-detect', 'gen-27-pii', now() + interval '5 minutes', '{"piiPolicy":{"enabled":true}}'::jsonb, 100)
     `;
     await sql`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
       values
         ('d27_pii_blk', 'o2', 'u2', 'p2', 'r27_pii_act', 'blk.pdf', 'application/pdf', 'u2/r27_pii_act/raw/blk.pdf', 'pii_blocked', 1),
-        ('d27_pii_proc', 'o2', 'u2', 'p2', 'r27_pii_act', 'proc.pdf', 'application/pdf', 'u2/r27_pii_act/raw/proc.pdf', 'processing', 1)
+        ('d27_pii_proc', 'o2', 'u2', 'p2', 'r27_pii_act', 'proc.pdf', 'application/pdf', 'u2/r27_pii_act/raw/proc.pdf', 'processing', 1),
+        ('d28-rescan', 'o2', 'u2', 'p2', 'r27_pii_act', 'rescan.pdf', 'application/pdf', 'u2/r27_pii_act/raw/rescan.pdf', 'processing', 1),
+        ('d28-0169', 'o2', 'u2', 'p2', 'r_done', 'legacy0169.pdf', 'application/pdf', 'u2/r_done/raw/legacy0169.pdf', 'completed', 1)
     `;
     await sql`
-      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts)
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token)
       values
-        ('r27_pii_act', 'd27_pii_blk', 'pii-detect', 'completed', 1),
-        ('r27_pii_act', 'd27_pii_proc', 'pii-detect', 'processing', 1)
+        ('r27_pii_act', 'd27_pii_blk', 'pii-detect', 'completed', 1, 'tok-blk-1'),
+        ('r27_pii_act', 'd27_pii_proc', 'pii-detect', 'processing', 1, 'tok-proc-1'),
+        ('r27_pii_act', 'd28-rescan', 'pii-detect', 'completed', 1, 'tok-rescan-1')
     `;
     await sql`
       insert into document_summary_trees (document_id, org_id, project_id, run_id, status, build_generation)
-      values ('d_done', 'o2', 'p2', 'r_done', 'ready', 2)
-      on conflict (document_id) do update set status = 'ready', build_generation = 2
+      values
+        ('d_done', 'o2', 'p2', 'r_done', 'ready', 2),
+        ('d28-0169', 'o2', 'p2', 'r_done', 'ready', 1)
+      on conflict (document_id) do update set status = 'ready', build_generation = excluded.build_generation
     `;
     await sql`
       insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
       values
         (
           'summary_tree_document', 'o2', 'o2|p2|d_done',
-          '{"projectId":"p2","documentId":"d_done","generation":1,"artifactRoots":["u2/r_done/summary-tree/d_done"]}'::jsonb,
+          '{"projectId":"p2","documentId":"d_done","generation":1,"spaces":[{"embeddingModel":"m1","dimension":4}],"artifactRoots":["u2/r_done/summary-tree/d_done"]}'::jsonb,
           'document_corrected', now() + interval '1 hour'
         ),
         (
           'summary_tree_document', 'o2', 'o2|p2|d27_nogen',
           '{"projectId":"p2","documentId":"d27_nogen","artifactRoots":["u2/r_done/summary-tree/d27_nogen"]}'::jsonb,
           'pii_withheld', now() + interval '1 hour'
+        ),
+        (
+          'summary_tree_document', 'o2', 'o2|p2|d28-0169',
+          '{"projectId":"p2","documentId":"d28-0169"}'::jsonb,
+          'legacy_0169', now() + interval '1 hour'
         )
     `;
+    // Architect R27 HIGH 1: Real Store.startDocumentStage(..., "pii-detect", { reopenCompleted: true }) under docslurp_worker
+    // succeeds on active processing document (changed-Markdown rescan), while obsolete token throws StaleExecutionError.
+    await sql`set role docslurp_worker`;
+    try {
+      const rescanState = await loadRunState(ledger27, "r27_pii_act");
+      expect(rescanState).not.toBeNull();
+      rescanState!.executionGeneration = "gen-27-pii";
+      // Obsolete reopenToken cannot reopen a completed pii-detect checkpoint:
+      rescanState!.setStageAttemptToken("d28-rescan", "pii-detect", "tok-obsolete");
+      await expect(
+        ledger27.startDocumentStage(rescanState!, "d28-rescan", "pii-detect", { reopenCompleted: true }),
+      ).rejects.toBeInstanceOf(StaleExecutionError);
+      // Matching observed checkpoint token reopens cleanly under docslurp_worker:
+      rescanState!.setStageAttemptToken("d28-rescan", "pii-detect", "tok-rescan-1");
+      await ledger27.startDocumentStage(rescanState!, "d28-rescan", "pii-detect", { reopenCompleted: true });
+      // Architect R27 HIGH 2: Real withdrawSummaryTreeForPii on legacy 0169 generation-less row succeeds and stays unconditional!
+      const withdrew0169 = await withdrawSummaryTreeForPii(sql as never, "d28-0169");
+      expect(withdrew0169).toBe(true);
+    } finally {
+      await sql`reset role`;
+    }
+    const [r28RescanStage] = await sql<{ status: string; attempts: number; token_changed: boolean }[]>`
+      select status, attempts, (attempt_token is not null and attempt_token <> 'tok-rescan-1') as token_changed
+      from document_run_stage_states
+      where run_id = 'r27_pii_act' and document_id = 'd28-rescan' and stage_name = 'pii-detect'
+    `;
+    expect(r28RescanStage).toEqual({ status: "processing", attempts: 2, token_changed: true });
+    const [r28Legacy0169Row] = await sql<{ reason: string; has_gen: boolean }[]>`
+      select reason, (payload ? 'generation') as has_gen
+      from storage_cleanup_queue
+      where kind = 'summary_tree_document' and target = 'o2|p2|d28-0169'
+    `;
+    expect(r28Legacy0169Row).toEqual({ reason: "pii_withheld", has_gen: false });
+    const [r28Legacy0169Tree] = await sql<{ status: string; error: string | null }[]>`
+      select status, error from document_summary_trees where document_id = 'd28-0169'
+    `;
+    expect(r28Legacy0169Tree).toEqual({ status: "partial", error: "pii-withheld" });
+
     await sql.begin(async (tx) => {
       await tx`set local role docslurp_worker`;
       // R26-B1: Cannot withdraw live completed doc when piiPolicy is disabled:
       await expect(
         tx.savepoint((sp) => sp`update documents set status = 'pii_blocked', metadata = '{"pii":{"blocked":true}}'::jsonb where id = 'd_done'`),
       ).rejects.toMatchObject({ code: "55000" });
-      // R26-B1: Cannot reopen completed pii-detect stage back to processing:
+      // R26-B1 / R27 HIGH 1: Still cannot reopen completed pii-detect stage on pii_blocked document:
       await expect(
         tx.savepoint((sp) => sp`
           update document_run_stage_states
-          set status = 'processing', attempts = 2
+          set status = 'processing', attempts = 2, attempt_token = 'tok-blk-2'
           where run_id = 'r27_pii_act' and document_id = 'd27_pii_blk' and stage_name = 'pii-detect'
         `),
       ).rejects.toMatchObject({ code: "55000" });
@@ -4632,12 +4804,31 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           where kind = 'summary_tree_document' and target = 'o2|p2|d_done'
         `),
       ).rejects.toMatchObject({ code: "55000" });
-      // R26-B2: Cannot inject generation onto generation-less pii_withheld row:
+      // R26-B2 / R27 HIGH 2: Worker attempt to inject generation: 0 onto unconditional row is stripped (stays unconditional):
+      await tx`
+        update storage_cleanup_queue
+        set payload = payload || '{"generation":0}'::jsonb
+        where kind = 'summary_tree_document' and target = 'o2|p2|d27_nogen'
+      `;
+      const [nogenAfter] = await tx<{ has_gen: boolean }[]>`
+        select (payload ? 'generation') as has_gen
+        from storage_cleanup_queue
+        where kind = 'summary_tree_document' and target = 'o2|p2|d27_nogen'
+      `;
+      expect(nogenAfter?.has_gen).toBe(false);
+      // Perf R27 EXCEPT guard: Cannot remove an existing root or space from summary_tree_document payload:
       await expect(
         tx.savepoint((sp) => sp`
           update storage_cleanup_queue
-          set payload = payload || '{"generation":0}'::jsonb
-          where kind = 'summary_tree_document' and target = 'o2|p2|d27_nogen'
+          set payload = jsonb_set(payload, '{artifactRoots}', '[]'::jsonb)
+          where kind = 'summary_tree_document' and target = 'o2|p2|d_done'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = jsonb_set(payload, '{spaces}', '[]'::jsonb)
+          where kind = 'summary_tree_document' and target = 'o2|p2|d_done'
         `),
       ).rejects.toMatchObject({ code: "55000" });
       // R26-B2: Cannot append malformed-format org-owned string to artifactRoots:
@@ -4649,11 +4840,11 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         `),
       ).rejects.toMatchObject({ code: "55000" });
     });
-    await sql`delete from storage_cleanup_queue where target in ('o2|p2|d_done', 'o2|p2|d27_nogen')`;
-    await sql`delete from document_summary_trees where document_id = 'd_done'`;
-    await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc')`;
+    await sql`delete from storage_cleanup_queue where target in ('o2|p2|d_done', 'o2|p2|d27_nogen', 'o2|p2|d28-0169')`;
+    await sql`delete from document_summary_trees where document_id in ('d_done', 'd28-0169')`;
+    await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd28-0169')`;
     await sql`delete from project_runs where id in ('r27_comp', 'r27_n1_comp', 'r27_pii_act')`;
-    await sql`delete from document_cleanup_queue where document_id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd28-0169')`;
     await sql`delete from storage_cleanup_queue where target in ('u1/r27_comp/', 'u1/r27_n1_comp/', 'u2/r27_pii_act/')`;
   }, 60_000);
 
@@ -4782,31 +4973,34 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
         values
           ('summary_tree_document', 'o_rep', 'o_rep|p_rep|d_rep_null|artifact-watch', '{"projectId":"p_rep","documentId":"d_rep_null","artifactWatch":true,"artifactRoots":null}'::jsonb, 'summary_tree_artifact_watch'),
-          ('summary_tree_document', 'o_rep', 'o_rep|p_rep|d_rep_orphan|artifact-watch', '{"projectId":"p_rep","documentId":"d_rep_orphan","artifactWatch":true,"artifactRoots":null}'::jsonb, 'summary_tree_artifact_watch');
+          ('summary_tree_document', 'o_rep', 'o_rep|p_rep|d-rep-orphan|artifact-watch', '{"projectId":"p_rep","documentId":"d-rep-orphan","artifactWatch":true,"artifactRoots":null}'::jsonb, 'summary_tree_artifact_watch');
       `);
       await applyMigration(replayDb, "20261230T0845_project_run_briefs");
       const firstPass = (await replayDb.query<{ document_id: string; org_id: string; user_root_authorized: boolean }>(
         `select document_id, org_id, user_root_authorized from document_cleanup_queue where document_id = 'd_rep_null'`,
       )).rows;
       expect(firstPass).toEqual([{ document_id: "d_rep_null", org_id: "o_rep", user_root_authorized: true }]);
-      const firstWatches = (await replayDb.query<{ target: string; roots: unknown; attempts: number; prefix_authorized: boolean }>(
-        `select target, payload->'artifactRoots' as roots, attempts, prefix_authorized
+      const firstWatches = (await replayDb.query<{ target: string; roots: unknown; attempts: number; prefix_authorized: boolean; quarantined: boolean }>(
+        `select target, payload->'artifactRoots' as roots, attempts, prefix_authorized,
+           (not_before = 'infinity'::timestamptz) as quarantined
          from storage_cleanup_queue
-         where target in ('o_rep|p_rep|d_rep_null|artifact-watch', 'o_rep|p_rep|d_rep_orphan|artifact-watch')
+         where target in ('o_rep|p_rep|d_rep_null|artifact-watch', 'o_rep|p_rep|d-rep-orphan|artifact-watch')
          order by target asc`,
       )).rows;
       expect(firstWatches).toEqual([
+        {
+          target: "o_rep|p_rep|d-rep-orphan|artifact-watch",
+          roots: null,
+          attempts: 10,
+          prefix_authorized: false,
+          quarantined: true,
+        },
         {
           target: "o_rep|p_rep|d_rep_null|artifact-watch",
           roots: ["u_rep/r_rep_null/summary-tree/d_rep_null"],
           attempts: 0,
           prefix_authorized: true,
-        },
-        {
-          target: "o_rep|p_rep|d_rep_orphan|artifact-watch",
-          roots: null,
-          attempts: 10,
-          prefix_authorized: false,
+          quarantined: false,
         },
       ]);
 
@@ -4815,13 +5009,120 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         `select document_id, org_id, user_root_authorized from document_cleanup_queue where document_id = 'd_rep_null'`,
       )).rows;
       expect(secondPass).toEqual(firstPass);
-      const secondWatches = (await replayDb.query<{ target: string; roots: unknown; attempts: number; prefix_authorized: boolean }>(
-        `select target, payload->'artifactRoots' as roots, attempts, prefix_authorized
+      const secondWatches = (await replayDb.query<{ target: string; roots: unknown; attempts: number; prefix_authorized: boolean; quarantined: boolean }>(
+        `select target, payload->'artifactRoots' as roots, attempts, prefix_authorized,
+           (not_before = 'infinity'::timestamptz) as quarantined
          from storage_cleanup_queue
-         where target in ('o_rep|p_rep|d_rep_null|artifact-watch', 'o_rep|p_rep|d_rep_orphan|artifact-watch')
+         where target in ('o_rep|p_rep|d_rep_null|artifact-watch', 'o_rep|p_rep|d-rep-orphan|artifact-watch')
          order by target asc`,
       )).rows;
       expect(secondWatches).toEqual(firstWatches);
+
+      // Architect R27 HIGH 3: Quarantined malformed watch stays permanently skipped across multiple sweeps
+      // alongside unrelated due work, then repairs and drains cleanly via real watchSummaryTreeArtifact.
+      await applyMigration(replayDb, "20261230T0846_chat_turns_brief_provenance");
+      await applyMigration(replayDb, "20261230T0847_chat_turns_brief_provenance_validate");
+      await applyMigration(replayDb, "20261230T0848_document_chunks_run_doc_page_idx");
+      const { PGLiteSocketServer: ReplaySocketServer } = await import("@electric-sql/pglite-socket");
+      const replayServer = new ReplaySocketServer({ db: replayDb, port: 0, host: "127.0.0.1" });
+      await replayServer.start();
+      const [, replayPortStr] = replayServer.getServerConn().split(":");
+      const replaySql = postgres({
+        host: "127.0.0.1",
+        port: Number(replayPortStr),
+        database: "postgres",
+        username: "postgres",
+        max: 1,
+      });
+      try {
+        await replaySql`do $$ begin
+          if not exists (select 1 from pg_roles where rolname = 'docslurp_app') then create role docslurp_app nologin; end if;
+          if not exists (select 1 from pg_roles where rolname = 'docslurp_worker') then create role docslurp_worker nologin; end if;
+          if not exists (select 1 from pg_roles where rolname = 'docslurp_backup') then create role docslurp_backup nologin; end if;
+        end $$`;
+        await reconcileRoleGrants(replayDb as never);
+        await replaySql`update storage_cleanup_queue set not_before = now() + interval '1 day' where target = 'o_rep|p_rep|d_rep_null|artifact-watch'`;
+        await replaySql`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values
+            ('doppler_folder', 'o_rep', 'u_rep/r_rep_explicit/doppler/d-unrel-1/', '{"documentId":"d-unrel-1"}'::jsonb, 'doppler_superseded', now()),
+            ('doppler_folder', 'o_rep', 'u_rep/r_rep_explicit/doppler/d-unrel-2/', '{"documentId":"d-unrel-2"}'::jsonb, 'doppler_superseded', now())
+        `;
+        const repS3Live = new Set([
+          "u_rep/r_rep_explicit/doppler/d-unrel-1/fig.png",
+          "u_rep/r_rep_explicit/doppler/d-unrel-2/fig.png",
+          "u_rep/r_rep_explicit/summary-tree/d-rep-orphan/tree.json",
+        ]);
+        const repDeleted: string[] = [];
+        const repStorage = {
+          bucket: "b",
+          listKeys: async ({ prefix }: { prefix: string }) => ({
+            keys: [...repS3Live].filter((k) => k.startsWith(prefix)),
+          }),
+          deleteKeys: async (keys: string[]) => {
+            for (const key of keys) {
+              repS3Live.delete(key);
+              repDeleted.push(key);
+            }
+          },
+        };
+        await replaySql`set role docslurp_worker`;
+        try {
+          // Two sweeps process only unrelated work; quarantined malformed watch is never claimed:
+          const s1 = await drainStorageCleanupQueue(replaySql as never, repStorage, { graceSeconds: 0, batchSize: 1, deleteSources: true, lancedbRoot: "/tmp/lancedb" });
+          const s2 = await drainStorageCleanupQueue(replaySql as never, repStorage, { graceSeconds: 0, batchSize: 1, deleteSources: true, lancedbRoot: "/tmp/lancedb" });
+          expect(s1).toMatchObject({ purged: 1, failed: 0 });
+          expect(s2).toMatchObject({ purged: 1, failed: 0 });
+        } finally {
+          await replaySql`reset role`;
+        }
+        const [stillQuarantined] = await replaySql<{ attempts: number; last_error: string | null; quarantined: boolean }[]>`
+          select attempts, last_error, (not_before = 'infinity'::timestamptz) as quarantined
+          from storage_cleanup_queue
+          where target = 'o_rep|p_rep|d-rep-orphan|artifact-watch'
+        `;
+        expect(stillQuarantined).toEqual({
+          attempts: 10,
+          last_error: "Quarantined malformed summary_tree_document artifactRoots pending reconciliation",
+          quarantined: true,
+        });
+        // Repair the exact migration-quarantined watch via real watchSummaryTreeArtifact under docslurp_worker:
+        await replaySql`set role docslurp_worker`;
+        try {
+          await watchSummaryTreeArtifact(replaySql as never, {
+            scope: { orgId: "o_rep", projectId: "p_rep" },
+            documentId: "d-rep-orphan",
+            artifactRoot: "u_rep/r_rep_explicit/summary-tree/d-rep-orphan",
+          });
+        } finally {
+          await replaySql`reset role`;
+        }
+        const [repairedWatch] = await replaySql<{ prefix_authorized: boolean; attempts: number; last_error: string | null; finite_future: boolean }[]>`
+          select prefix_authorized, attempts, last_error,
+            (not_before <> 'infinity'::timestamptz and not_before > now() + interval '12 hours') as finite_future
+          from storage_cleanup_queue
+          where target = 'o_rep|p_rep|d-rep-orphan|artifact-watch'
+        `;
+        expect(repairedWatch).toEqual({
+          prefix_authorized: true,
+          attempts: 0,
+          last_error: null,
+          finite_future: true,
+        });
+        // Once due, repaired watch drains cleanly and deletes its S3 object!
+        await replaySql`update storage_cleanup_queue set not_before = now() where target = 'o_rep|p_rep|d-rep-orphan|artifact-watch'`;
+        await replaySql`set role docslurp_worker`;
+        try {
+          const s3 = await drainStorageCleanupQueue(replaySql as never, repStorage, { graceSeconds: 0, batchSize: 1, deleteSources: true, lancedbRoot: "/tmp/lancedb" });
+          expect(s3).toMatchObject({ purged: 1, failed: 0 });
+        } finally {
+          await replaySql`reset role`;
+        }
+        expect(repDeleted).toContain("u_rep/r_rep_explicit/summary-tree/d-rep-orphan/tree.json");
+      } finally {
+        await replaySql.end({ timeout: 5 });
+        await replayServer.stop();
+      }
     } finally {
       await replayDb.close();
     }
