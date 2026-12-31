@@ -1141,7 +1141,8 @@ class ColumnOrderTest(unittest.TestCase):
         self.assertEqual(self.read(rows).split('\n'), [f'Item {i} {i}.00' for i in range(10)])
 
     def test_form_beside_independent_prose_keeps_its_own_lines(self):
-        fields = self.column('field', 50, 90, 6, step=40)
+        # The fields sit between the paragraph's lines: nothing ties a field to a line of the paragraph.
+        fields = self.column('field', 50, 90, 6, top=109, step=40)
         prose = self.column('prose', 140, 480, 14)
         for rtl in (False, True):
             text = self.read(fields + prose, rtl)
@@ -1152,8 +1153,8 @@ class ColumnOrderTest(unittest.TestCase):
                 self.assertLess(text.index('prose line 13'), text.index('field line 0'))
 
     def test_form_amounts_stay_with_labels_beside_a_dense_paragraph(self):
-        items = (self.column('label', 50, 200, 10, step=40)
-                 + self.column('amount', 250, 280, 8, step=40)
+        items = (self.column('label', 50, 200, 10, top=109, step=40)
+                 + self.column('amount', 250, 280, 8, top=109, step=40)
                  + self.column('paragraph', 350, 610, 20))
         text = self.read(items)
         self.assertIn('label line 0 amount line 0', text)
@@ -1162,6 +1163,100 @@ class ColumnOrderTest(unittest.TestCase):
     def test_aligned_short_keys_and_long_descriptions_stay_rows(self):
         text = self.read(self.column('key', 50, 90, 14) + self.column('description', 140, 480, 14))
         self.assertLess(text.index('description line 0'), text.index('key line 1'))
+
+    def test_hanging_labels_stay_with_the_lines_they_label(self):
+        # A numbered clause list, a glossary, a list of references: each label sits on the first line of a wrapped entry.
+        for lines_per_entry in (2, 3):
+            labels = [_line(f'[{index}]', 50, 90, 100 + 20 * lines_per_entry * index) for index in range(8)]
+            entries = self.column('clause', 140, 480, 8 * lines_per_entry)
+            for rtl in (False, True):
+                with self.subTest(lines_per_entry=lines_per_entry, rtl=rtl):
+                    read = self.read(labels + entries, rtl).split('\n')
+                    for index in range(8):
+                        first = f'clause line {lines_per_entry * index}'
+                        self.assertIn(f'{first} [{index}]' if rtl else f'[{index}] {first}', read)
+
+    def test_columns_that_pause_together_still_read_one_after_another(self):
+        # Two columns of export-control questions: each column breaks between its own questions, and only once do both
+        # break at the same height. A running header and a footer sit apart at the top and the foot of the page.
+        header = [_line('48 | MVIDIA export handbook', 50, 250, 60), _line('311', 620, 650, 60)]
+        left = [_line(f'left {block}.{line}', 50, 330, 100 + 50 * block + 20 * line) for block in range(6) for line in range(2)]
+        right = [_line(f'right {block}.{line}', 370, 650, top + 20 * line) for block, top in enumerate((100, 166, 250, 316)) for line in range(3)]
+        footer = [_line('MVIDIA confidential', 280, 420, 410)]
+        for rtl in (False, True):
+            with self.subTest(rtl=rtl):
+                parts = self.read(header + left + right + footer, rtl).split('\n\n')
+                self.assertEqual(parts[0], '311 48 | MVIDIA export handbook' if rtl else '48 | MVIDIA export handbook 311')
+                self.assertEqual(parts[-1], 'MVIDIA confidential')
+                body = '\n'.join(parts[1:-1]).split('\n')
+                first, second = (right, left) if rtl else (left, right)
+                self.assertEqual(body, [item['text'] for item in first] + [item['text'] for item in second])
+
+    def test_a_crossing_box_cuts_only_the_columns_it_reaches(self):
+        # A worksheet with its title across the first two of three columns: the third column has no part in it and reads
+        # in full after them, instead of being cut where the worksheet ends.
+        title = [_line('Worksheet 7. Leather jacket allowance', 50, 430, 100)]
+        worksheet = []
+        for row in range(5):
+            worksheet += [_line(f'allowance {row}', 50, 200, 130 + 32 * row), _line(f'${row}', 300, 330, 130 + 32 * row)]
+        note = [_line('If the allowance exceeds the order, return the jacket to MVIDIA.', 50, 430, 300)]
+        first = self.column('first', 50, 230, 10, top=330)
+        second = self.column('second', 250, 430, 10, top=330)
+        third = self.column('third', 450, 650, 22, top=100)
+        third[3]['box'][0] = 438   # one line set out into the gutter: no clean cut runs the whole height of the page
+        text = self.read(title + worksheet + note + first + second + third)
+        self.assertEqual(text.split('\n\n')[-1], '\n'.join(f'third line {index}' for index in range(22)))
+        order = ['Worksheet 7', 'allowance 0 $0', 'allowance 4 $4', 'If the allowance', 'first line 0', 'first line 9', 'second line 0', 'second line 9', 'third line 0']
+        self.assertEqual(sorted(order, key=text.index), order)
+        reversed_text = self.read(title + worksheet + note + first + second + third, rtl=True)
+        self.assertLess(reversed_text.index('third line 21'), reversed_text.index('Worksheet 7'))
+        self.assertEqual(sorted(reversed_text.split()), sorted(text.split()))
+
+    def test_sidebar_reads_after_the_body_it_sits_beside(self):
+        body = self.column('body', 50, 430, 24)
+        sidebar = self.column('note', 470, 650, 9, top=140, step=26)
+        text = self.read(body + sidebar)
+        self.assertEqual(text.split('\n\n'), ['\n'.join(f'body line {i}' for i in range(24)), '\n'.join(f'note line {i}' for i in range(9))])
+
+    def test_full_width_table_and_footer_keep_their_place_under_columns(self):
+        columns = self.column('left', 50, 330, 8) + self.column('right', 370, 650, 8)
+        table = []
+        for row in range(5):
+            table += [_line(f'GPU lot {row}', 50, 150, 330 + 20 * row), _line(f'{row} pallets', 320, 400, 330 + 20 * row), _line(f'{row}00 kg', 590, 650, 330 + 20 * row)]
+        footer = [_line('Shipping manifest 7 of 9', 280, 420, 500)]
+        parts = self.read(columns + table + footer).split('\n\n')
+        self.assertEqual(parts[2].split('\n'), [f'GPU lot {row} {row} pallets {row}00 kg' for row in range(5)])
+        self.assertEqual(parts[3], 'Shipping manifest 7 of 9')
+        self.assertEqual([part.split('\n')[0] for part in parts[:2]], ['left line 0', 'right line 0'])
+
+    def test_grid_of_wrapped_cells_reads_cell_by_cell(self):
+        # A depot directory in two columns: every row holds two entries starting on one line, and some entries wrap to
+        # different lengths, so the entries are running text. Each entry reads whole, row by row.
+        lengths = ((3, 3), (4, 2), (3, 3), (2, 4))
+        items, top = [], 100
+        for row, (left, right) in enumerate(lengths):
+            items += [_line(f'depot {row} west {line}', 50, 330, top + 20 * line) for line in range(left)]
+            items += [_line(f'depot {row} east {line}', 370, 650, top + 20 * line) for line in range(right)]
+            top += 20 * max(left, right) + 20
+        for rtl in (False, True):
+            with self.subTest(rtl=rtl):
+                parts = self.read(items, rtl).split('\n\n')
+                expected = []
+                for row, (left, right) in enumerate(lengths):
+                    west = '\n'.join(f'depot {row} west {line}' for line in range(left))
+                    east = '\n'.join(f'depot {row} east {line}' for line in range(right))
+                    expected += [east, west] if rtl else [west, east]
+                self.assertEqual(parts, expected)
+
+    def test_weak_gutter_evidence_keeps_the_line_order(self):
+        module = _load_module()
+        # Too few lines on one side, a column of short cells, and a gutter narrower than a line is tall: one region each.
+        few = self.column('left', 50, 330, 8) + self.column('right', 370, 650, 3)
+        cells = self.column('left', 50, 330, 8) + self.column('n', 370, 400, 8)
+        narrow = self.column('left', 50, 330, 8) + self.column('right', 338, 650, 8)
+        for items in (few, cells, narrow):
+            self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in items])), 1)
+            self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in items], True)), 1)
 
     def test_rows_that_break_across_every_column_stay_rows(self):
         # Two wide cells per row, rows separated by gaps across both: a table of prose cells, read row by row.
