@@ -23,6 +23,8 @@ const MAX_COLUMNS = 100;
 const MAX_SLOTS = 20_000;
 /** Header cells tried as the one over-reaching span (each try re-places the header). */
 const MAX_HEADER_CELLS = 200;
+/** Rows filled in one half only before two halves count as tables of their own. */
+const MIN_INDEPENDENT_ROWS = 2;
 /** Body rows that must agree before they corroborate a width. */
 const MIN_BODY_ROWS = 3;
 
@@ -96,7 +98,9 @@ function sections(rows: Rows): { head: Rows; body: Rows } | null {
  * - exactly one header cell whose span, shortened (a column span by the excess, or a row span to its own row), makes
  *   every header row fill exactly that width;
  * - after that, every column sits under a nonblank single-column label of its own.
- * Two candidate spans, a column left unlabelled or uneven body rows leave the table as read.
+ * Two candidate spans, a column left unlabelled or uneven body rows leave the table as read. (One reading stays
+ * indistinguishable and is resolved towards the span: a table whose last labelled column is empty in every row, read
+ * with that cell left out of every row. A single value there makes the rows uneven, and the table is left as read.)
  *
  * A table whose rows were already closed with empty cells (it was rendered before) qualifies only for the row-span
  * slip, when the closing columns are empty in every row and exactly as wide as the group: sublabels sitting over
@@ -212,7 +216,8 @@ function joinSymbolColumn(input: Rows, firstBody: number, col: number): Rows | n
  * - the first row repeats itself: both halves start with a label of their own and continue with the same two or more
  *   distinct column labels, exactly;
  * - both label columns hold labels, never figures;
- * - the halves keep their own rows: some row is empty in one half and not in the other.
+ * - the halves keep their own rows: at least MIN_INDEPENDENT_ROWS rows are empty in one half and not in the other (rows
+ *   that pair an entry on the left with one on the right, such as fixtures, fill both).
  * Within a half, a later row that repeats the column labels under a different first label starts a further table (a
  * second titled block under the first). Rows of a half that are entirely empty were only keeping the other half's place
  * and are left out; every other cell is kept as read. A block that would hold no rows leaves the table as read.
@@ -228,7 +233,7 @@ export function splitSideBySideTables(rows: Rows): Rows[] | null {
   if (!header[0] || !header[half] || labels.some((text, i) => !text || text !== header[half + 1 + i]) || new Set(labels).size !== labels.length) return null;
   const sides = [0, 1].map((side) => rows.map((row) => row.cells.slice(side * half, (side + 1) * half)));
   const empty = (cells: VisionTableCell[]) => cells.every(blank);
-  if (!rows.some((_, r) => r > 0 && empty(sides[0]![r]!) !== empty(sides[1]![r]!))) return null;
+  if (rows.filter((_, r) => r > 0 && empty(sides[0]![r]!) !== empty(sides[1]![r]!)).length < MIN_INDEPENDENT_ROWS) return null;
   if (sides.some((side) => side.some((cells, r) => r > 0 && NUMERIC.test(cells[0]!.t)))) return null;
   const tables: Rows[] = [];
   for (const side of sides) {

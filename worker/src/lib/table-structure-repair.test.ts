@@ -149,6 +149,9 @@ describe("two tables read side by side as one", () => {
   it("leaves one table alone", () => {
     // Halves of equal length never show that their rows are independent.
     expect(splitSideBySideTables(fused().slice(0, 3))).toBeNull();
+    // One row without a counterpart is not enough: rows may pair an entry on the left with one on the right.
+    const paired = fused().filter((_, r) => r !== 4).map((row, r) => r === 4 ? body("Freight", "8", "11", "Suede", "1", "0") : row);
+    expect(splitSideBySideTables(paired)).toBeNull();
     // The period labels must repeat exactly, and there must be several of them.
     const renamed = fused();
     renamed[0]!.cells[5]!.t = "FY27";
