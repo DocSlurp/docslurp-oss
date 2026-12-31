@@ -1248,6 +1248,28 @@ class ColumnOrderTest(unittest.TestCase):
                     expected += [east, west] if rtl else [west, east]
                 self.assertEqual(parts, expected)
 
+    def test_wide_table_set_apart_above_columns_keeps_its_rows(self):
+        # A manifest table across the page, a small gap, then a paragraph beside a chart's scattered labels: the table's
+        # cells cross the gutter too often for the page to split as a whole, so the block under the gap is read on its own.
+        table = []
+        for row in range(8):
+            table += [_line(f'lot {row}', 50, 110, 100 + 20 * row), _line(f'{row} GPUs', 200, 290, 100 + 20 * row),
+                      _line(f'bay {row}', 320, 400, 100 + 20 * row), _line(f'{row}0 kg', 580, 650, 100 + 20 * row)]
+        prose = self.column('handbook', 50, 330, 16, top=285)
+        labels = [_line(f'axis {index}', 380 + 37 * (index % 5), 410 + 37 * (index % 5), 290 + 23 * index) for index in range(10)]
+        caption = self.column('caption', 370, 650, 4, top=530, step=17)
+        parts = self.read(table + prose + labels + caption).split('\n\n')
+        self.assertEqual(parts[0].split('\n'), [f'lot {row} {row} GPUs bay {row} {row}0 kg' for row in range(8)])
+        self.assertEqual(parts[1], '\n'.join(f'handbook line {index}' for index in range(16)))
+        self.assertEqual(' '.join(parts[2:]).split(), ' '.join([f'axis {index}' for index in range(10)] + [f'caption line {index}' for index in range(4)]).split())
+
+    def test_paired_columns_in_a_block_set_apart_stay_rows(self):
+        # Under a heading paragraph, two columns of wide cells whose lines pair one for one: a table as likely as text.
+        intro = self.column('intro', 50, 650, 3)
+        pairs = self.column('term', 50, 330, 8, top=185) + self.column('meaning', 370, 650, 8, top=185)
+        lines = self.read(intro + pairs).replace('\n\n', '\n').split('\n')
+        self.assertEqual(lines[3:], [f'term line {index} meaning line {index}' for index in range(8)])
+
     def test_weak_gutter_evidence_keeps_the_line_order(self):
         module = _load_module()
         # Too few lines on one side, a column of short cells, and a gutter narrower than a line is tall: one region each.
@@ -1308,6 +1330,27 @@ class ColumnOrderTest(unittest.TestCase):
                 self.assertEqual(sorted(text.split()), sorted(' '.join(item['text'] for item in page).split()))
                 self.assertLess(text.index('Heading across'), text.index('left line 0'))
                 self.assertLess(text.index('left line 7'), text.index('A heading halfway down'))
+
+    def test_random_layouts_read_every_box_exactly_once(self):
+        module = _load_module()
+        import random
+        rng = random.Random(7)
+        for trial in range(200):
+            items = []
+            # Up to four columns of ragged blocks, with stray headings, labels and page furniture thrown across them.
+            edges = sorted(rng.sample(range(40, 700, 20), rng.randint(2, 5)))
+            for index, (x0, x1) in enumerate(zip(edges, edges[1:])):
+                top = rng.randint(60, 140)
+                for line in range(rng.randint(0, 30)):
+                    top += rng.choice((20, 20, 20, 34, 60))
+                    items.append(_line(f'c{index}-{line}', x0 + rng.choice((0, 0, 6)), x1 - rng.choice((8, 8, 30, 90)), top))
+            for extra in range(rng.randint(0, 6)):
+                x0 = rng.randint(20, 500)
+                items.append(_line(f'x{extra}', x0, x0 + rng.choice((25, 120, 400, 640)), rng.randint(20, 760), rng.choice((15, 15, 40))))
+            for rtl in (False, True):
+                regions = module.reading_regions([dict(item) for item in items], rtl)
+                self.assertTrue(all(regions), trial)
+                self.assertEqual(sorted(entry['text'] for region in regions for entry in region), sorted(item['text'] for item in items), trial)
 
     def test_coordinates_that_are_not_finite_keep_the_line_order(self):
         module = _load_module()

@@ -564,10 +564,10 @@ BAND_GAP = 3.0               # a full-width vertical gap this many heights tall 
 GRID_MIN_SHARED = 0.5        # in a grid, the row boundaries are at least this share of the breaks the busiest column has
 GRID_MIN_ALIGNED = 0.75      # in a grid, the cells of at least this share of the rows start or centre on the same line
 GRID_ALIGN = 0.5             # cells start (or centre) on the same line when they are within this many heights
-STRIP_GAP = 1.5              # a full-width gap this many heights tall sets a single line apart at the top or foot of a page
+APART_GAP = 1.5              # a full-width gap this many heights tall sets a block or a running header or footer apart
 FORM_MIN_PARAGRAPH = 12      # a paragraph beside a form holds at least this many lines,
 FORM_MIN_ASPECT = 12.0       # each at least this many heights wide at the median
-FORM_ALIGN = 0.3             # a field sits on a paragraph line when their centres are within this many heights
+FORM_ALIGN = 0.2             # a field sits on a paragraph line when their centres are within this many heights
 FORM_MAX_ALIGNED = 0.5       # a form reads apart from a paragraph when at most this share of its fields sits on its lines
 ORDER_MAX_DEPTH = 6
 # Past this many boxes a page keeps the line-by-line order: the gutter search is quadratic in the boxes allowed to cross.
@@ -792,7 +792,7 @@ def _edge_strips(entries, height):
     """(top line or None, body, bottom line or None): a single line set apart from everything else on the page by a
     full-width gap, at its top or its foot (a running header, a footer, a page number). It reads in place, before or
     after the columns, instead of opening or closing whichever column it happens to sit above or below."""
-    bands = _split_at_gaps(entries, STRIP_GAP * height)
+    bands = _split_at_gaps(entries, APART_GAP * height)
     top = bands[0] if len(bands) > 1 and _is_line(bands[0]) else None
     bottom = bands[-1] if len(bands) > (2 if top else 1) and _is_line(bands[-1]) else None
     body = [entry for band in bands[(1 if top else 0):(len(bands) - 1 if bottom else len(bands))] for entry in band]
@@ -819,9 +819,10 @@ def _column_groups(columns, spanning):
     return groups
 
 
-def reading_regions(entries, rtl=False, height=None, depth=0):
+def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=False):
     """The page's boxes as a list of regions in reading order; each region is then read line by line. `entries` carry a
-    level-frame 'box' [x0, y0, x1, y1]. Columns read left to right (right to left for RTL scripts)."""
+    level-frame 'box' [x0, y0, x1, y1]. Columns read left to right (right to left for RTL scripts). With
+    `paired_stay_rows`, columns whose lines all pair up across the gutter stay one region (they may be a table's rows)."""
     if len(entries) < 2 * COLUMN_MIN_BOXES or depth > ORDER_MAX_DEPTH or len(entries) > ORDER_MAX_BOXES:
         return [entries] if entries else []
     if depth == 0 and not all(math.isfinite(v) for entry in entries for v in entry['box']):
@@ -839,8 +840,18 @@ def reading_regions(entries, rtl=False, height=None, depth=0):
         crossing = int(GUTTER_MAX_CROSSING * len(entries))
         found = _columns(entries, height, crossing) if crossing else None
     if found is None:
+        # No columns across the whole region: a block set apart by a smaller gap (a table over two columns, a figure
+        # and its paragraph under a heading) may still hold some. The split is kept only when it finds them, and never
+        # for columns that could as well be a table's rows.
+        bands = _split_at_gaps(entries, APART_GAP * height)
+        if len(bands) > 1:
+            parts = [reading_regions(band, rtl, height, depth + 1, True) for band in bands]
+            if any(len(part) > 1 for part in parts):
+                return _flatten(parts)
         return [entries]
     columns, spanning = found
+    if paired_stay_rows and _lines_pair(columns, height):
+        return [entries]
     inside = [entry for column in columns for entry in column]
     rows = _split_at_gaps(inside, ROW_GAP * height)
     if _is_grid(columns, rows, height):
@@ -863,38 +874,34 @@ def reading_regions(entries, rtl=False, height=None, depth=0):
         if top or bottom:
             return ([top] if top else []) + reading_regions(body, rtl, height, depth + 1) + ([bottom] if bottom else [])
     groups = _column_groups(columns, spanning) if spanning else [[index] for index in range(len(columns))]
-    if len(groups) > 1:
-        # Columns no crossing box reaches read in full, in their place among the rest.
-        if rtl:
-            groups.reverse()
-        regions = []
-        for group in groups:
-            members = [entry for index in group for entry in columns[index]]
-            if len(group) > 1:
-                left = min(entry['box'][0] for entry in members)
-                right = max(entry['box'][2] for entry in members)
-                members += [entry for entry in spanning if entry['box'][0] < right and entry['box'][2] > left]
-            regions += reading_regions(members, rtl, height, depth + 1)
-        return regions
     if rtl:
-        columns.reverse()
-        inside = [entry for column in columns for entry in column]
-    # Boxes crossing a gutter (headings, full-width figures' captions) cut the columns into bands read in turn.
-    spanning.sort(key=lambda entry: (entry['box'][1], entry['box'][0]))
-    spanning_ids = {id(entry) for entry in spanning}
+        groups = [group[::-1] for group in reversed(groups)]
     regions = []
-    previous = float('-inf')
-    for spanner in spanning + [None]:
-        edge = _centre_y(spanner) if spanner else float('inf')
-        band = [entry for entry in inside if previous <= _centre_y(entry) < edge]
-        if band:
-            regions += reading_regions(band, rtl, height, depth + 1)
-        if spanner:
-            if regions and len(regions[-1]) == 1 and id(regions[-1][0]) in spanning_ids:
-                regions[-1] = regions[-1] + [spanner]   # consecutive crossing boxes read together
-            else:
-                regions.append([spanner])
-        previous = edge
+    for group in groups:
+        # Columns no crossing box reaches read in full, in their place among the rest.
+        if len(group) == 1:
+            regions += reading_regions(columns[group[0]], rtl, height, depth + 1)
+            continue
+        inside = [entry for index in group for entry in columns[index]]
+        left = min(entry['box'][0] for entry in inside)
+        right = max(entry['box'][2] for entry in inside)
+        # Boxes crossing a gutter (headings, full-width figures' captions) cut the columns they join into bands read in
+        # turn.
+        crossing = sorted((entry for entry in spanning if len(groups) == 1 or (entry['box'][0] < right and entry['box'][2] > left)),
+                          key=lambda entry: (entry['box'][1], entry['box'][0]))
+        crossing_ids = {id(entry) for entry in crossing}
+        previous = float('-inf')
+        for spanner in crossing + [None]:
+            edge = _centre_y(spanner) if spanner else float('inf')
+            band = [entry for entry in inside if previous <= _centre_y(entry) < edge]
+            if band:
+                regions += reading_regions(band, rtl, height, depth + 1)
+            if spanner:
+                if regions and len(regions[-1]) == 1 and id(regions[-1][0]) in crossing_ids:
+                    regions[-1] = regions[-1] + [spanner]   # consecutive crossing boxes read together
+                else:
+                    regions.append([spanner])
+            previous = edge
     return regions
 
 
