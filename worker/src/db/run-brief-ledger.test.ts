@@ -3272,6 +3272,145 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await tx`update document_cleanup_queue set vector_targets = '[]'::jsonb where document_id = 'd20_dcq_guard'`;
     });
     await sql`delete from document_cleanup_queue where document_id = 'd20_dcq_guard'`;
+
+    // 7j. Round 21 regressions (Architect R20 HIGH 1/2/MEDIUM + Adversarial R20-B1/B2):
+    //     - Architect R20 HIGH 1: Same-org run deletion preserves pre-existing 'run_creation' reason on storage_cleanup_queue.
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values ('r21_same_rc', 'o1', 'u1', 'p1', 'ingest', 'completed', 'completed', 'gen-21-rc')
+    `;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
+      values ('storage_prefix', 'o1', 'u1/r21_same_rc/', '{"projectId":"p1"}'::jsonb, array['s3://b/u1/upload/raw/src.pdf'], 'run_creation', now())
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx`delete from project_runs where id = 'r21_same_rc'`;
+    });
+    const [r21RcRow] = await sql<{ org_id: string; reason: string; prefix_authorized: boolean; seg2_verified: boolean }[]>`
+      select org_id, reason, prefix_authorized, seg2_verified from storage_cleanup_queue where target = 'u1/r21_same_rc/'
+    `;
+    expect(r21RcRow).toEqual({ org_id: "o1", reason: "run_creation", prefix_authorized: true, seg2_verified: true });
+    await sql`delete from storage_cleanup_queue where target = 'u1/r21_same_rc/'`;
+
+    //     - Architect R20 MEDIUM: Unchanged dangling historical reindex_of does NOT block unrelated same-org previous_version_id update.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, reindex_of)
+      values ('d21_hist', 'o1', 'u1', 'p1', 'r1', 'hist.pdf', 'application/pdf', 'u1/r1/raw/hist21.pdf', 'completed', 1, 'd21_deleted_pred')
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx`update documents set previous_version_id = 'd1' where id = 'd21_hist'`;
+    });
+    await sql`delete from documents where id = 'd21_hist'`;
+    await sql`delete from document_cleanup_queue where document_id = 'd21_hist'`;
+
+    //     - Adversarial R20-B1: Multi-user run with offboarded member deletes cleanly as worker & authorizes both user prefixes;
+    //       cascading DELETE FROM projects on a legacy org_id IS NULL run propagates OLD.org_id to storage_cleanup_queue.
+    await sql`insert into "user" (id, email, name) values ('u_off21', 'off21@mvidia.test', 'Offboarded 21')`;
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values ('r21_multi', 'o1', 'u1', 'p1', 'ingest', 'completed', 'completed', 'gen-21-mu')
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values ('d21_off', 'o1', 'u_off21', 'p1', 'r21_multi', 'off.pdf', 'application/pdf', 'u_off21/r21_multi/raw/off.pdf', 'completed', 1)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx`delete from project_runs where id = 'r21_multi'`;
+    });
+    const r21MultiScq = await sql<{ target: string; org_id: string; prefix_authorized: boolean; seg2_verified: boolean }[]>`
+      select target, org_id, prefix_authorized, seg2_verified
+      from storage_cleanup_queue
+      where target in ('u1/r21_multi/', 'u_off21/r21_multi/')
+      order by target asc
+    `;
+    expect(r21MultiScq).toEqual([
+      { target: "u1/r21_multi/", org_id: "o1", prefix_authorized: true, seg2_verified: true },
+      { target: "u_off21/r21_multi/", org_id: "o1", prefix_authorized: true, seg2_verified: true },
+    ]);
+    await sql`delete from storage_cleanup_queue where target in ('u1/r21_multi/', 'u_off21/r21_multi/')`;
+    await sql`delete from documents where id = 'd21_off'`;
+    await sql`delete from document_cleanup_queue where document_id = 'd21_off'`;
+
+    await sql`insert into projects (id, org_id, user_id, name) values ('p21_leg', 'o1', 'u1', 'Legacy Project 21')`;
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation)
+      values ('r21_leg_null', 'o1', 'u_off21', 'p21_leg', 'ingest', 'completed', 'completed', 'gen-21-leg')
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local session_replication_role = replica`;
+      await tx`update project_runs set org_id = null where id = 'r21_leg_null'`;
+    });
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_app`;
+      await tx`delete from projects where id = 'p21_leg'`;
+    });
+    const [r21LegScq] = await sql<{ org_id: string; prefix_authorized: boolean; seg2_verified: boolean }[]>`
+      select org_id, prefix_authorized, seg2_verified from storage_cleanup_queue where target = 'u_off21/r21_leg_null/'
+    `;
+    expect(r21LegScq).toEqual({ org_id: "o1", prefix_authorized: true, seg2_verified: true });
+    await sql`delete from storage_cleanup_queue where target = 'u_off21/r21_leg_null/'`;
+    await sql`delete from "user" where id = 'u_off21'`;
+
+    //     - Adversarial R20-B2: Direct worker INSERT into document_cleanup_queue cannot forge shares_vectors,
+    //       kg_node_ids, or raw-URI / unmatched vector_targets (55000), and resolveVectorLocation rejects cross-org URIs.
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_cleanup_queue (
+            document_id, org_id, project_id, user_id, run_id, source_key,
+            delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids
+          ) values ('d_other', 'o2', 'p2', 'u2', 'r_other', 'k3', false, false, true, '[]'::jsonb, '{}', '{}')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_cleanup_queue (
+            document_id, org_id, project_id, user_id, run_id, source_key,
+            delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids
+          ) values ('d1', 'o1', 'p1', 'u1', 'r1', 'k1', false, false, false, '[{"backend":"lancedb","uri":"/tmp/lancedb/o2/p2","table":"chunks"}]'::jsonb, '{}', '{}')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_cleanup_queue (
+            document_id, org_id, project_id, user_id, run_id, source_key,
+            delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids
+          ) values ('d1', 'o1', 'p1', 'u1', 'r1', 'k1', false, false, false, '[]'::jsonb, '{}', array['n_forged'])
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`
+      insert into document_cleanup_queue (
+        document_id, org_id, project_id, user_id, run_id, source_key,
+        delete_source, keep_shared_artifacts, shares_vectors, vector_targets, artifact_uris, kg_node_ids, not_before
+      ) values (
+        'd21_xorg_uri', 'o1', 'p1', 'u1', 'r1', null,
+        false, false, false, '[{"backend":"lancedb","uri":"/tmp/lancedb/o2/p2/vectors-m-4","table":"chunks"}]'::jsonb, '{}', '{}', now()
+      )
+    `;
+    const r21DeletedVectorUris: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      await drainDocumentCleanupQueue(
+        sql as never,
+        { bucket: "b", listKeys: async () => ({ keys: [] }), deleteKeys: async () => {} },
+        {
+          graceSeconds: 0,
+          batchSize: 10,
+          deleteSources: true,
+          lancedbRoot: "/tmp/lancedb",
+          deleteVectorRows: async (args) => { r21DeletedVectorUris.push(args.uri); },
+        },
+      );
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r21DeletedVectorUris).toEqual([]);
+    await sql`delete from document_cleanup_queue where document_id = 'd21_xorg_uri'`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {

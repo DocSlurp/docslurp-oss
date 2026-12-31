@@ -209,6 +209,41 @@ BEGIN
       SELECT 1 FROM public.project_runs pr
       WHERE pr.user_id = root_seg AND pr.org_id = p_org_id
     )
+    OR (
+      second_seg <> ''
+      AND (
+        EXISTS (
+          SELECT 1
+          FROM public.project_runs pr
+          LEFT JOIN LATERAL (
+            SELECT p.org_id FROM public.projects p WHERE pr.org_id IS NULL AND p.id = pr.project_id OFFSET 0
+          ) prp ON pr.org_id IS NULL
+          WHERE pr.id = second_seg
+            AND pr.user_id = root_seg
+            AND coalesce(
+              pr.org_id,
+              prp.org_id,
+              CASE WHEN current_setting('docslurp.deleting_project_id', true) = pr.project_id
+                   THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
+            ) = p_org_id
+        )
+        OR EXISTS (
+          SELECT 1
+          FROM public.documents d
+          LEFT JOIN LATERAL (
+            SELECT p.org_id FROM public.projects p WHERE d.org_id IS NULL AND p.id = d.project_id OFFSET 0
+          ) dp ON d.org_id IS NULL
+          WHERE d.run_id = second_seg
+            AND d.user_id = root_seg
+            AND coalesce(
+              d.org_id,
+              dp.org_id,
+              CASE WHEN current_setting('docslurp.deleting_project_id', true) = d.project_id
+                   THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
+            ) = p_org_id
+        )
+      )
+    )
   ) THEN
     RETURN false;
   END IF;
@@ -222,7 +257,13 @@ BEGIN
       OR EXISTS (
         SELECT 1 FROM public.project_runs sr
         LEFT JOIN public.projects sp ON sp.id = sr.project_id
-        WHERE sr.id = second_seg AND coalesce(sr.org_id, sp.org_id) = p_org_id
+        WHERE sr.id = second_seg
+          AND coalesce(
+            sr.org_id,
+            sp.org_id,
+            CASE WHEN current_setting('docslurp.deleting_project_id', true) = sr.project_id
+                 THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
+          ) = p_org_id
       )
       OR EXISTS (
         SELECT 1 FROM public.upload_sessions sus
@@ -326,7 +367,7 @@ BEGIN
            OFFSET 0
          ) fd
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> p_org_id
@@ -341,7 +382,7 @@ BEGIN
            OFFSET 0
          ) fd
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> p_org_id
@@ -351,7 +392,7 @@ BEGIN
          FROM public.document_artifact_refs ar
          JOIN public.documents fd ON fd.id = ar.document_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE ar.active
            AND public.docslurp_normalize_storage_key(ar.uri) = norm_key
@@ -363,7 +404,7 @@ BEGIN
          FROM public.document_run_stage_states st
          JOIN public.documents fd ON fd.id = st.document_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE st.artifact_uri IS NOT NULL
            AND public.docslurp_normalize_storage_key(st.artifact_uri) = norm_key
@@ -375,7 +416,7 @@ BEGIN
          FROM public.project_run_stage_states pst
          JOIN public.project_runs pr ON pr.id = pst.run_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = pr.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE pr.org_id IS NULL AND p.id = pr.project_id OFFSET 0
          ) pp ON pr.org_id IS NULL
          WHERE pst.artifact_uri IS NOT NULL
            AND public.docslurp_normalize_storage_key(pst.artifact_uri) = norm_key
@@ -434,7 +475,7 @@ BEGIN
          LEFT JOIN LATERAL (
            SELECT p.org_id
            FROM public.projects p
-           WHERE p.id = pr.project_id
+           WHERE pr.org_id IS NULL AND p.id = pr.project_id
            OFFSET 0
          ) p ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
@@ -454,7 +495,7 @@ BEGIN
          LEFT JOIN LATERAL (
            SELECT p.org_id
            FROM public.projects p
-           WHERE p.id = pr.project_id
+           WHERE pr.org_id IS NULL AND p.id = pr.project_id
            OFFSET 0
          ) p ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
@@ -1300,13 +1341,35 @@ BEGIN
       IF is_worker_role THEN
         IF NEW.delete_source IS DISTINCT FROM false
            OR NEW.keep_shared_artifacts IS DISTINCT FROM false
+           OR NEW.shares_vectors IS DISTINCT FROM false
            OR cardinality(coalesce(NEW.artifact_uris, '{}'::text[])) > 0
+           OR cardinality(coalesce(NEW.kg_node_ids, '{}'::text[])) > 0
+           OR jsonb_typeof(coalesce(NEW.vector_targets, '[]'::jsonb)) <> 'array'
+           OR EXISTS (
+             SELECT 1
+             FROM jsonb_array_elements(coalesce(NEW.vector_targets, '[]'::jsonb)) AS vt(elem)
+             WHERE jsonb_typeof(vt.elem) <> 'object'
+                OR vt.elem ? 'uri'
+                OR NOT EXISTS (
+                  SELECT 1
+                  FROM public.vector_indexes vi
+                  WHERE vi.document_id = NEW.document_id
+                    AND vi.backend = vt.elem->>'backend'
+                    AND vi.embedding_model = vt.elem->>'embeddingModel'
+                    AND vi.dimension::text = vt.elem->>'dimension'
+                    AND (NOT (vt.elem ? 'table') OR vt.elem->>'table' IN ('chunks', 'summaries'))
+                )
+           )
            OR NOT EXISTS (
              SELECT 1
              FROM public.documents d
              LEFT JOIN public.project_runs r ON r.id = d.run_id
+             LEFT JOIN public.projects p ON p.id = d.project_id
              WHERE d.id = NEW.document_id
-               AND coalesce(d.org_id, r.org_id, '') = coalesce(NEW.org_id, '')
+               AND coalesce(NEW.org_id, '') IN (
+                 coalesce(d.org_id, r.org_id, ''),
+                 coalesce(d.org_id, r.org_id, p.org_id, '')
+               )
                AND d.user_id IS NOT DISTINCT FROM NEW.user_id
                AND d.project_id IS NOT DISTINCT FROM NEW.project_id
                AND d.run_id IS NOT DISTINCT FROM NEW.run_id
@@ -1395,6 +1458,7 @@ BEGIN
      OR NEW.keep_shared_artifacts IS DISTINCT FROM OLD.keep_shared_artifacts
      OR NEW.shares_vectors IS DISTINCT FROM OLD.shares_vectors
      OR (NEW.vector_targets IS DISTINCT FROM OLD.vector_targets AND NEW.vector_targets <> '[]'::jsonb)
+     OR (NEW.kg_node_ids IS DISTINCT FROM OLD.kg_node_ids AND cardinality(coalesce(NEW.kg_node_ids, '{}'::text[])) > 0)
      OR NEW.artifact_uris IS DISTINCT FROM OLD.artifact_uris
      OR NEW.user_root_authorized IS DISTINCT FROM OLD.user_root_authorized THEN
     RAISE EXCEPTION 'worker role cannot mutate document_cleanup_queue authorization fields'
@@ -1456,16 +1520,58 @@ ALTER TABLE public.storage_cleanup_queue
   ADD COLUMN IF NOT EXISTS prefix_authorized boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS seg2_verified boolean NOT NULL DEFAULT false;
 --> statement-breakpoint
--- Redefine `enqueue_run_storage_cleanup()` so ON CONFLICT updates `org_id`, `payload`, `reason`
--- from the actually deleting run and resets `artifact_uris` when `org_id` changes, preventing a
--- stale unverified row from another org from hijacking a shared-user run's cleanup prefix.
+-- Backfill missing `project_runs.org_id` from `projects.org_id`, and publish transaction-local
+-- deleting project context in `BEFORE DELETE ON projects` so cascading `project_runs` deletion
+-- preserves org scope even for any legacy null-org run.
+UPDATE public.project_runs r
+SET org_id = p.org_id
+FROM public.projects p
+WHERE r.org_id IS NULL
+  AND p.id = r.project_id
+  AND p.org_id IS NOT NULL;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.record_deleting_project_org() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+BEGIN
+  PERFORM set_config('docslurp.deleting_project_id', coalesce(OLD.id, ''), true);
+  PERFORM set_config('docslurp.deleting_project_org_id', coalesce(OLD.org_id, ''), true);
+  RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_record_deleting_project_org'
+      AND tgrelid = 'public.projects'::regclass
+  ) THEN
+    CREATE TRIGGER trg_record_deleting_project_org
+      BEFORE DELETE ON public.projects
+      FOR EACH ROW
+      EXECUTE FUNCTION public.record_deleting_project_org();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
+-- Redefine `enqueue_run_storage_cleanup()` so ON CONFLICT updates `org_id` and `payload` from the
+-- actually deleting run, preserves `run_creation` reason on same-org conflict, and resets
+-- `reason`/`artifact_uris` when `org_id` changes, preventing a stale unverified row from another
+-- org from hijacking a shared-user run's cleanup prefix.
 CREATE OR REPLACE FUNCTION public.enqueue_run_storage_cleanup() RETURNS trigger
 LANGUAGE plpgsql
 SET search_path = pg_catalog, public
 AS $$
 DECLARE
   grace interval := CASE WHEN OLD.status IN ('queued', 'processing') THEN interval '15 minutes' ELSE interval '0' END;
-  eff_org_id text := coalesce(OLD.org_id, (SELECT p.org_id FROM public.projects p WHERE p.id = OLD.project_id));
+  eff_org_id text := coalesce(
+    OLD.org_id,
+    (SELECT p.org_id FROM public.projects p WHERE p.id = OLD.project_id),
+    CASE WHEN current_setting('docslurp.deleting_project_id', true) = OLD.project_id
+         THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
+  );
 BEGIN
   INSERT INTO public.storage_cleanup_queue (kind, org_id, target, payload, artifact_uris, reason, not_before)
   SELECT 'storage_prefix', eff_org_id, owners.user_id || '/' || OLD.id || '/',
@@ -1488,7 +1594,12 @@ BEGIN
   ON CONFLICT (kind, target) DO UPDATE SET
     org_id = excluded.org_id,
     payload = excluded.payload,
-    reason = excluded.reason,
+    reason = CASE
+      WHEN storage_cleanup_queue.org_id IS NOT DISTINCT FROM excluded.org_id
+           AND storage_cleanup_queue.reason = 'run_creation'
+      THEN storage_cleanup_queue.reason
+      ELSE excluded.reason
+    END,
     artifact_uris = CASE
       WHEN storage_cleanup_queue.org_id IS DISTINCT FROM excluded.org_id THEN excluded.artifact_uris
       ELSE ARRAY(SELECT DISTINCT unnest(storage_cleanup_queue.artifact_uris || excluded.artifact_uris))
@@ -1552,6 +1663,35 @@ BEGIN
         SELECT 1 FROM public.documents d
         WHERE d.org_id = NEW.org_id AND d.user_id = target_root
       )
+      OR (
+        target_seg2 <> ''
+        AND (
+          EXISTS (
+            SELECT 1 FROM public.project_runs r
+            LEFT JOIN public.projects rp ON rp.id = r.project_id
+            WHERE r.id = target_seg2
+              AND r.user_id = target_root
+              AND coalesce(
+                r.org_id,
+                rp.org_id,
+                CASE WHEN current_setting('docslurp.deleting_project_id', true) = r.project_id
+                     THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
+              ) = NEW.org_id
+          )
+          OR EXISTS (
+            SELECT 1 FROM public.documents d
+            LEFT JOIN public.projects dp ON dp.id = d.project_id
+            WHERE d.run_id = target_seg2
+              AND d.user_id = target_root
+              AND coalesce(
+                d.org_id,
+                dp.org_id,
+                CASE WHEN current_setting('docslurp.deleting_project_id', true) = d.project_id
+                     THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
+              ) = NEW.org_id
+          )
+        )
+      )
     )
     AND public.docslurp_storage_key_owned_by_org(NEW.target || 'x', NEW.org_id, NULL, NULL, NULL);
 
@@ -1565,7 +1705,13 @@ BEGIN
       OR EXISTS (
         SELECT 1 FROM public.project_runs sr
         LEFT JOIN public.projects sp ON sp.id = sr.project_id
-        WHERE sr.id = target_seg2 AND coalesce(sr.org_id, sp.org_id) = NEW.org_id
+        WHERE sr.id = target_seg2
+          AND coalesce(
+            sr.org_id,
+            sp.org_id,
+            CASE WHEN current_setting('docslurp.deleting_project_id', true) = sr.project_id
+                 THEN nullif(current_setting('docslurp.deleting_project_org_id', true), '') END
+          ) = NEW.org_id
       )
       OR EXISTS (
         SELECT 1 FROM public.upload_sessions sus
@@ -1937,7 +2083,7 @@ BEGIN
            OFFSET 0
          ) fd
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -1952,7 +2098,7 @@ BEGIN
            OFFSET 0
          ) fd
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -1968,7 +2114,7 @@ BEGIN
          ) ar
          JOIN public.documents fd ON fd.id = ar.document_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -1984,7 +2130,7 @@ BEGIN
          ) st
          JOIN public.documents fd ON fd.id = st.document_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -2000,7 +2146,7 @@ BEGIN
          ) pst
          JOIN public.project_runs pr ON pr.id = pst.run_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = pr.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE pr.org_id IS NULL AND p.id = pr.project_id OFFSET 0
          ) pp ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, pp.org_id) IS NOT NULL
            AND coalesce(pr.org_id, pp.org_id) <> uk.org_id
@@ -2057,7 +2203,7 @@ BEGIN
          LEFT JOIN LATERAL (
            SELECT p.org_id
            FROM public.projects p
-           WHERE p.id = pr.project_id
+           WHERE pr.org_id IS NULL AND p.id = pr.project_id
            OFFSET 0
          ) p ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
@@ -2077,7 +2223,7 @@ BEGIN
          LEFT JOIN LATERAL (
            SELECT p.org_id
            FROM public.projects p
-           WHERE p.id = pr.project_id
+           WHERE pr.org_id IS NULL AND p.id = pr.project_id
            OFFSET 0
          ) p ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
@@ -2452,32 +2598,34 @@ BEGIN
     END IF;
 
     -- Worker roles cannot link updated documents to cross-org documents via reuse/dedup/version columns.
+    -- Validate only columns that actually changed (or all five if org_id/project_id changed) so an
+    -- unchanged historical `reindex_of` pointer to a deleted predecessor never blocks unrelated updates.
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
          SELECT 1
-         FROM (
-           SELECT n.id, n.org_id, n.project_id,
-                  n.reused_from_document_id, n.deduped_from_document_id,
-                  n.previous_version_id, n.superseded_by_document_id, n.reindex_of
-           FROM new_rows n
-           EXCEPT
-           SELECT o.id, o.org_id, o.project_id,
-                  o.reused_from_document_id, o.deduped_from_document_id,
-                  o.previous_version_id, o.superseded_by_document_id, o.reindex_of
-           FROM old_rows o
-         ) ch
-         LEFT JOIN public.projects p ON p.id = ch.project_id
+         FROM new_rows n
+         JOIN old_rows o ON o.id = n.id
+         LEFT JOIN public.projects p ON p.id = n.project_id
          CROSS JOIN LATERAL (
-           VALUES (ch.reused_from_document_id), (ch.deduped_from_document_id),
-                  (ch.previous_version_id), (ch.superseded_by_document_id), (ch.reindex_of)
-         ) AS ref(target_id)
-         LEFT JOIN public.documents td ON td.id = ref.target_id
+           VALUES
+             (n.reused_from_document_id, o.reused_from_document_id),
+             (n.deduped_from_document_id, o.deduped_from_document_id),
+             (n.previous_version_id, o.previous_version_id),
+             (n.superseded_by_document_id, o.superseded_by_document_id),
+             (n.reindex_of, o.reindex_of)
+         ) AS ref(new_target_id, old_target_id)
+         LEFT JOIN public.documents td ON td.id = ref.new_target_id
          LEFT JOIN public.projects tp ON tp.id = td.project_id
-         WHERE ref.target_id IS NOT NULL
+         WHERE ref.new_target_id IS NOT NULL
+           AND (
+             ref.new_target_id IS DISTINCT FROM ref.old_target_id
+             OR n.org_id IS DISTINCT FROM o.org_id
+             OR n.project_id IS DISTINCT FROM o.project_id
+           )
            AND (
              td.id IS NULL
-             OR coalesce(ch.org_id, p.org_id) IS NULL
-             OR coalesce(td.org_id, tp.org_id) IS DISTINCT FROM coalesce(ch.org_id, p.org_id)
+             OR coalesce(n.org_id, p.org_id) IS NULL
+             OR coalesce(td.org_id, tp.org_id) IS DISTINCT FROM coalesce(n.org_id, p.org_id)
            )
        ) THEN
       RAISE EXCEPTION 'worker role cannot link documents to cross-organization documents'
@@ -2683,7 +2831,7 @@ BEGIN
            OFFSET 0
          ) fd
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -2698,7 +2846,7 @@ BEGIN
            OFFSET 0
          ) fd
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -2714,7 +2862,7 @@ BEGIN
          ) ar
          JOIN public.documents fd ON fd.id = ar.document_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -2730,7 +2878,7 @@ BEGIN
          ) st
          JOIN public.documents fd ON fd.id = st.document_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = fd.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE fd.org_id IS NULL AND p.id = fd.project_id OFFSET 0
          ) fp ON fd.org_id IS NULL
          WHERE coalesce(fd.org_id, fp.org_id) IS NOT NULL
            AND coalesce(fd.org_id, fp.org_id) <> uk.org_id
@@ -2746,7 +2894,7 @@ BEGIN
          ) pst
          JOIN public.project_runs pr ON pr.id = pst.run_id
          LEFT JOIN LATERAL (
-           SELECT p.org_id FROM public.projects p WHERE p.id = pr.project_id OFFSET 0
+           SELECT p.org_id FROM public.projects p WHERE pr.org_id IS NULL AND p.id = pr.project_id OFFSET 0
          ) pp ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, pp.org_id) IS NOT NULL
            AND coalesce(pr.org_id, pp.org_id) <> uk.org_id
@@ -2803,7 +2951,7 @@ BEGIN
          LEFT JOIN LATERAL (
            SELECT p.org_id
            FROM public.projects p
-           WHERE p.id = pr.project_id
+           WHERE pr.org_id IS NULL AND p.id = pr.project_id
            OFFSET 0
          ) p ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL
@@ -2823,7 +2971,7 @@ BEGIN
          LEFT JOIN LATERAL (
            SELECT p.org_id
            FROM public.projects p
-           WHERE p.id = pr.project_id
+           WHERE pr.org_id IS NULL AND p.id = pr.project_id
            OFFSET 0
          ) p ON pr.org_id IS NULL
          WHERE coalesce(pr.org_id, p.org_id) IS NOT NULL

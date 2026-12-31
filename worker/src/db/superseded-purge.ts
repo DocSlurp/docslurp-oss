@@ -495,7 +495,7 @@ export async function forgetEmbeddingReuseRefsForKeys(
     `;
     return;
   }
-  if (orgScope instanceof Map) {
+  if (typeof orgScope === "object" && typeof orgScope.get === "function") {
     const pairs = new Map<string, { uri: string; orgId: string }>();
     for (const key of embeddingKeys) {
       const orgId = orgScope.get(key)?.trim();
@@ -1035,10 +1035,27 @@ type VectorLocation = { uri: string; table: string };
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
+/** True when a direct LanceDB target URI is safely anchored under `<lancedbRoot>/<orgId>/`. */
+function isOrgAnchoredLanceDbUri(lancedbRoot: string, orgId: string, uri: string): boolean {
+  if (!SAFE_ID.test(orgId)) return false;
+  const trimmedRoot = lancedbRoot.trim().replace(/\/+$/, "");
+  const trimmedUri = uri.trim();
+  if (!trimmedRoot || !trimmedUri || /[\x00-\x1f\x7f\\]/.test(trimmedUri)) return false;
+  const prefix = `${trimmedRoot}/${orgId}/`;
+  if (!trimmedUri.startsWith(prefix) || trimmedUri.length <= prefix.length) return false;
+  const suffix = trimmedUri.slice(prefix.length);
+  const segs = suffix.split("/");
+  return segs.every((s) => s !== "" && s !== "." && s !== "..");
+}
+
 /** A queued vector target in its project's LanceDB database; null when it cannot be resolved safely. */
 function resolveVectorLocation(lancedbRoot: string, orgId: string, projectId: string, target: VectorTarget): VectorLocation | null {
   if (target.backend !== "lancedb") return null;
-  if ("uri" in target && target.uri && target.table) return { uri: target.uri, table: target.table };
+  if ("uri" in target && target.uri && target.table) {
+    if (!isLanceDbVectorTable(target.table)) return null;
+    if (!isOrgAnchoredLanceDbUri(lancedbRoot, orgId, target.uri)) return null;
+    return { uri: target.uri, table: target.table };
+  }
   if (!("embeddingModel" in target) || !SAFE_ID.test(orgId) || !SAFE_ID.test(projectId)) return null;
   // A payload may name the table (the summaries table of a deleted project); an unknown name resolves to nothing.
   const table = target.table ?? LANCEDB_CHUNKS_TABLE;
@@ -2189,7 +2206,7 @@ export async function classifyCleanupKeyOwnership(
         offset 0
       ) d
       left join lateral (
-        select p.org_id from projects p where p.id = d.project_id offset 0
+        select p.org_id from projects p where d.org_id is null and p.id = d.project_id offset 0
       ) dp on d.org_id is null
       where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
@@ -2203,7 +2220,7 @@ export async function classifyCleanupKeyOwnership(
         offset 0
       ) d
       left join lateral (
-        select p.org_id from projects p where p.id = d.project_id offset 0
+        select p.org_id from projects p where d.org_id is null and p.id = d.project_id offset 0
       ) dp on d.org_id is null
       where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
@@ -2219,7 +2236,7 @@ export async function classifyCleanupKeyOwnership(
       ) ar
       join documents d on d.id = ar.document_id
       left join lateral (
-        select p.org_id from projects p where p.id = d.project_id offset 0
+        select p.org_id from projects p where d.org_id is null and p.id = d.project_id offset 0
       ) dp on d.org_id is null
       where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
@@ -2234,7 +2251,7 @@ export async function classifyCleanupKeyOwnership(
       ) st
       join documents d on d.id = st.document_id
       left join lateral (
-        select p.org_id from projects p where p.id = d.project_id offset 0
+        select p.org_id from projects p where d.org_id is null and p.id = d.project_id offset 0
       ) dp on d.org_id is null
       where coalesce(d.org_id, dp.org_id) is not null and coalesce(d.org_id, dp.org_id) <> u.org_id
       union
@@ -2249,7 +2266,7 @@ export async function classifyCleanupKeyOwnership(
       ) pst
       join project_runs pr on pr.id = pst.run_id
       left join lateral (
-        select p.org_id from projects p where p.id = pr.project_id offset 0
+        select p.org_id from projects p where pr.org_id is null and p.id = pr.project_id offset 0
       ) pp on pr.org_id is null
       where coalesce(pr.org_id, pp.org_id) is not null and coalesce(pr.org_id, pp.org_id) <> u.org_id
       union

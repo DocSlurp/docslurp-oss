@@ -717,10 +717,19 @@ export class Maintenance {
           select 1
           from documents source
           join documents reusing on reusing.reused_from_document_id = source.id
+          left join projects rp on rp.id = reusing.project_id
           join project_runs reusing_run on reusing_run.id = reusing.run_id
+          left join projects rrp on rrp.id = reusing_run.project_id
           where source.run_id = r.id
-            and reusing.org_id is not distinct from r.org_id
-            and reusing_run.org_id is not distinct from r.org_id
+            and (
+              coalesce(r.org_id, w.org_id) is null
+              or coalesce(reusing.org_id, rp.org_id) is null
+              or coalesce(reusing_run.org_id, rrp.org_id) is null
+              or (
+                coalesce(reusing.org_id, rp.org_id) = coalesce(r.org_id, w.org_id)
+                and coalesce(reusing_run.org_id, rrp.org_id) = coalesce(r.org_id, w.org_id)
+              )
+            )
             and reusing_run.status not in ('completed', 'failed')
         )
       order by r.created_at asc
@@ -766,10 +775,19 @@ export class Maintenance {
                 select 1
                 from documents source
                 join documents reusing on reusing.reused_from_document_id = source.id
+                left join projects rp on rp.id = reusing.project_id
                 join project_runs reusing_run on reusing_run.id = reusing.run_id
+                left join projects rrp on rrp.id = reusing_run.project_id
                 where source.run_id = r.id
-                  and reusing.org_id is not distinct from r.org_id
-                  and reusing_run.org_id is not distinct from r.org_id
+                  and (
+                    coalesce(r.org_id, w.org_id) is null
+                    or coalesce(reusing.org_id, rp.org_id) is null
+                    or coalesce(reusing_run.org_id, rrp.org_id) is null
+                    or (
+                      coalesce(reusing.org_id, rp.org_id) = coalesce(r.org_id, w.org_id)
+                      and coalesce(reusing_run.org_id, rrp.org_id) = coalesce(r.org_id, w.org_id)
+                    )
+                  )
                   and reusing_run.status not in ('completed', 'failed')
               )
             for update of r nowait
@@ -1003,7 +1021,8 @@ export class Maintenance {
         });
       } catch (error) {
         if (this.isLockNotAvailable(error)) continue;
-        throw error;
+        console.error(`[maintenance] failed to delete expired run ${row.run_id}:`, error);
+        continue;
       }
       if (!purged) continue;
 
@@ -1053,10 +1072,19 @@ export class Maintenance {
           select 1
           from documents source
           join documents reusing on reusing.reused_from_document_id = source.id
+          left join projects rp on rp.id = reusing.project_id
           join project_runs reusing_run on reusing_run.id = reusing.run_id
+          left join projects rrp on rrp.id = reusing_run.project_id
           where source.run_id = r.id
-            and reusing.org_id is not distinct from r.org_id
-            and reusing_run.org_id is not distinct from r.org_id
+            and (
+              coalesce(r.org_id, w.org_id) is null
+              or coalesce(reusing.org_id, rp.org_id) is null
+              or coalesce(reusing_run.org_id, rrp.org_id) is null
+              or (
+                coalesce(reusing.org_id, rp.org_id) = coalesce(r.org_id, w.org_id)
+                and coalesce(reusing_run.org_id, rrp.org_id) = coalesce(r.org_id, w.org_id)
+              )
+            )
             and reusing_run.status not in ('completed', 'failed')
         )
       order by r.created_at asc
@@ -1096,10 +1124,19 @@ export class Maintenance {
                 select 1
                 from documents source
                 join documents reusing on reusing.reused_from_document_id = source.id
+                left join projects rp on rp.id = reusing.project_id
                 join project_runs reusing_run on reusing_run.id = reusing.run_id
+                left join projects rrp on rrp.id = reusing_run.project_id
                 where source.run_id = r.id
-                  and reusing.org_id is not distinct from r.org_id
-                  and reusing_run.org_id is not distinct from r.org_id
+                  and (
+                    coalesce(r.org_id, w.org_id) is null
+                    or coalesce(reusing.org_id, rp.org_id) is null
+                    or coalesce(reusing_run.org_id, rrp.org_id) is null
+                    or (
+                      coalesce(reusing.org_id, rp.org_id) = coalesce(r.org_id, w.org_id)
+                      and coalesce(reusing_run.org_id, rrp.org_id) = coalesce(r.org_id, w.org_id)
+                    )
+                  )
                   and reusing_run.status not in ('completed', 'failed')
               )
             for update of r nowait
@@ -1157,7 +1194,8 @@ export class Maintenance {
         });
       } catch (error) {
         if (this.isLockNotAvailable(error)) continue;
-        throw error;
+        console.error(`[maintenance] failed to delete expired run ${row.run_id}:`, error);
+        continue;
       }
       if (!deleted) continue;
       await this.notifySearchEligibilityChanged([row.project_id]);
