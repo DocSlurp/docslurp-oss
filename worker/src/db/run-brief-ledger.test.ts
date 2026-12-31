@@ -5629,14 +5629,71 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"none","scanPending":true,"scannedPages":[1,2]}}'::jsonb where id = 'd35-adv3-src'`),
       ).rejects.toMatchObject({ code: "55000" });
-      // Adversarial R34-ADV-4: fail-closed non-object metadata ('[]') cannot be wiped to '{}', nor written by worker:
+      // Adversarial R34-ADV-4: fail-closed non-object metadata ('[]') cannot be wiped to '{}', nor written/inserted by worker:
       await expect(
         tx.savepoint((sp) => sp`update documents set metadata = '{}'::jsonb where id = 'd35-adv4-nonobj'`),
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
         tx.savepoint((sp) => sp`update documents set metadata = '[]'::jsonb where id = 'd_done'`),
       ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, metadata)
+          values ('d36-nonobj-ins', 'o2', 'u2', 'p2', 'r27_pii_act', 'no.pdf', 'application/pdf', 'u2/r27_pii_act/raw/no.pdf', 'processing', 1, '[]'::jsonb)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Architect R35 #1: first full-document materialization on terminal completed multi-page map doc
+      // (both unmarked PII and empty metadata) completes directly to scanComplete=true under docslurp_worker,
+      // while R35-NOTE-1 rejects scanPending=true with omitted scannedPages:
+      await tx.savepoint(async (sp) => {
+        await recordDeferredPiiMatch(sp as never, "d35-legacy-unm", {
+          pages: new Map(), action: "block_indexing", runId: "r32_pii_done", pageCount: 3, sourceUri: "",
+          scan: { pages: new Set([1, 2, 3]), reset: false },
+        });
+        const [done] = await sp<{ pii: { scanComplete?: boolean; withheldPages?: number[] } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd35-legacy-unm'
+        `;
+        expect(done?.pii.scanComplete).toBe(true);
+        expect(done?.pii.withheldPages).toEqual([1]);
+      });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents
+          set metadata = '{"pii":{"scope":"pages","withheldPages":[1],"scanPending":true}}'::jsonb
+          where id = 'd35-legacy-unm'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
     });
+    // Round 36 regressions: Architect R35 #1 empty-metadata multi-page completion + Adversarial R35-ADV-1
+    // (unmarked/fail-closed td.metadata->'pii' cannot be laundered into d_src.scanComplete = true):
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, indexing_mode, page_count, canonical_id, reused_from_document_id, metadata)
+      values
+        ('d36-empty-3p', 'o2', 'u2', 'p2', 'r32_pii_done', 'e3p.pdf', 'application/pdf', 'u2/r32_pii_done/raw/e3p.pdf', 'completed', 'map', 3, 'd36-empty-3p', null, '{}'::jsonb),
+        ('d36-launder-src', 'o2', 'u2', 'p2', 'r27_pii_act', 'lsrc.pdf', 'application/pdf', 'u2/r27_pii_act/raw/lsrc.pdf', 'completed', 'map', 2, 'd36-launder-src', null, '{"pii":{"scope":"none","scanPending":true,"scannedPages":[1]}}'::jsonb),
+        ('d36-launder-td-unm', 'o2', 'u2', 'p2', 'r34_fi_bf', 'lsrc.pdf', 'application/pdf', 'u2/r27_pii_act/raw/lsrc.pdf', 'completed', 'visual', 2, 'd36-launder-src', 'd36-launder-src', '{"pii":{"scope":"none","scannedPages":[2]}}'::jsonb),
+        ('d36-launder-td-str', 'o2', 'u2', 'p2', 'r34_fi_bf', 'lsrc.pdf', 'application/pdf', 'u2/r27_pii_act/raw/lsrc.pdf', 'completed', 'visual', 2, 'd36-launder-src', 'd36-launder-src', '{"pii":{"scope":"none","blocked":"true","scanComplete":true}}'::jsonb)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx.savepoint(async (sp) => {
+        await recordDeferredPiiMatch(sp as never, "d36-empty-3p", {
+          pages: new Map(), action: "block_indexing", runId: "r32_pii_done", pageCount: 3, sourceUri: "",
+          scan: { pages: new Set([1, 2, 3]), reset: false },
+        });
+        const [done] = await sp<{ pii: { scanComplete?: boolean } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd36-empty-3p'
+        `;
+        expect(done?.pii.scanComplete).toBe(true);
+      });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set metadata = '{"pii":{"scope":"none","scanComplete":true}}'::jsonb where id = 'd36-launder-src'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`delete from documents where id in ('d36-empty-3p', 'd36-launder-src', 'd36-launder-td-unm', 'd36-launder-td-str')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d36-empty-3p', 'd36-launder-src', 'd36-launder-td-unm', 'd36-launder-td-str')`;
     await sql`delete from document_run_stage_states where document_id = 'd35-map-retry'`;
     await sql`delete from documents where id in ('d35-legacy-unm', 'd35-map-retry', 'd35-cov-src', 'd35-cov-tmp', 'd35-uncov-src', 'd35-uncov-tmp', 'd35-adv1-comp', 'd35-adv1-proc', 'd35-adv3-src', 'd35-adv3-tmp', 'd35-adv4-nonobj')`;
     await sql`delete from document_cleanup_queue where document_id in ('d35-legacy-unm', 'd35-map-retry', 'd35-cov-src', 'd35-cov-tmp', 'd35-uncov-src', 'd35-uncov-tmp', 'd35-adv1-comp', 'd35-adv1-proc', 'd35-adv3-src', 'd35-adv3-tmp', 'd35-adv4-nonobj')`;
