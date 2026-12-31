@@ -1023,7 +1023,7 @@ export class Maintenance {
         });
       } catch (error) {
         if (this.isLockNotAvailable(error)) continue;
-        console.error(`[maintenance] failed to delete expired run ${row.run_id}:`, error);
+        console.error(`[maintenance] failed to purge expired artifacts for run ${row.run_id}:`, error);
         continue;
       }
       if (!purged) continue;

@@ -81,7 +81,11 @@ AS $$
 DECLARE
   is_table_owner boolean;
 BEGIN
-  IF NEW.id IS DISTINCT FROM OLD.id OR NEW.org_id IS DISTINCT FROM OLD.org_id OR NEW.user_id IS DISTINCT FROM OLD.user_id THEN
+  IF NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.org_id IS DISTINCT FROM OLD.org_id
+     OR NEW.user_id IS DISTINCT FROM OLD.user_id
+     OR NEW.artifact_retention_days IS DISTINCT FROM OLD.artifact_retention_days
+     OR NEW.run_retention_days IS DISTINCT FROM OLD.run_retention_days THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
@@ -89,7 +93,7 @@ BEGIN
     WHERE c.oid = 'public.projects'::regclass;
     IF NOT coalesce(is_table_owner, false)
        AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
-      RAISE EXCEPTION 'worker role cannot mutate projects identity or tenant ownership columns (id, org_id, user_id)'
+      RAISE EXCEPTION 'worker role cannot mutate projects identity, tenant ownership, or retention policy columns'
         USING ERRCODE = '55000';
     END IF;
   END IF;
@@ -612,6 +616,7 @@ BEGIN
   IF OLD.artifacts_purged_at IS NOT NULL
      OR (OLD.artifacts_purged_at IS NULL AND NEW.artifacts_purged_at IS NOT NULL)
      OR NEW.id IS DISTINCT FROM OLD.id
+     OR NEW.created_at IS DISTINCT FROM OLD.created_at
      OR NEW.storage_prefix IS DISTINCT FROM OLD.storage_prefix
      OR NEW.extract_id IS DISTINCT FROM OLD.extract_id
      OR NEW.pipeline IS DISTINCT FROM OLD.pipeline
@@ -633,13 +638,28 @@ BEGIN
         RAISE EXCEPTION 'runtime role cannot mutate project_runs identity or tenant ownership columns (id, org_id, project_id, user_id)'
           USING ERRCODE = '55000';
       END IF;
-      -- Worker roles cannot stamp artifacts_purged_at on a non-terminal run.
-      IF OLD.artifacts_purged_at IS NULL
-         AND NEW.artifacts_purged_at IS NOT NULL
-         AND NEW.status NOT IN ('completed', 'failed')
-         AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
-        RAISE EXCEPTION 'worker role cannot mark a non-terminal run as artifact-purged'
-          USING ERRCODE = '55000';
+      -- Worker roles cannot mutate created_at or prematurely stamp artifacts_purged_at on
+      -- non-terminal or non-expired runs.
+      IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+        IF NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+          RAISE EXCEPTION 'worker role cannot mutate project_runs.created_at'
+            USING ERRCODE = '55000';
+        END IF;
+        IF OLD.artifacts_purged_at IS NULL
+           AND NEW.artifacts_purged_at IS NOT NULL THEN
+          IF OLD.status NOT IN ('completed', 'failed')
+             OR NEW.status NOT IN ('completed', 'failed')
+             OR NOT EXISTS (
+               SELECT 1
+               FROM public.projects p
+               WHERE p.id = OLD.project_id
+                 AND p.artifact_retention_days IS NOT NULL
+                 AND OLD.created_at < now() - make_interval(days => p.artifact_retention_days)
+             ) THEN
+            RAISE EXCEPTION 'worker role can mark artifacts_purged_at only on terminal runs past project artifact_retention_days'
+              USING ERRCODE = '55000';
+          END IF;
+        END IF;
       END IF;
       -- Worker roles never write `creation_source_keys`, `pipeline`, `storage_prefix`, or `extract_id`
       -- (all are API-configured run properties); freezing them unconditionally blocks cross-org
@@ -1365,7 +1385,15 @@ BEGIN
              LEFT JOIN public.project_runs r ON r.id = d.run_id
              LEFT JOIN public.projects p ON p.id = d.project_id
              WHERE d.id = NEW.document_id
-               AND (r.artifacts_purged_at IS NOT NULL OR d.purged_at IS NOT NULL)
+               AND (
+                 r.artifacts_purged_at IS NOT NULL
+                 OR (d.purged_at IS NOT NULL AND d.superseded_at IS NOT NULL)
+                 OR (
+                   r.status IN ('completed', 'failed')
+                   AND p.artifact_retention_days IS NOT NULL
+                   AND r.created_at < now() - make_interval(days => p.artifact_retention_days)
+                 )
+               )
                AND coalesce(NEW.org_id, '') IN (
                  coalesce(d.org_id, r.org_id, ''),
                  coalesce(d.org_id, r.org_id, p.org_id, '')
@@ -1564,7 +1592,10 @@ BEGIN
         WHEN storage_cleanup_queue.org_id IS DISTINCT FROM excluded.org_id THEN excluded.artifact_uris
         ELSE ARRAY(SELECT DISTINCT unnest(storage_cleanup_queue.artifact_uris || excluded.artifact_uris))
       END,
-      not_before = greatest(storage_cleanup_queue.not_before, excluded.not_before),
+      not_before = least(
+        greatest(storage_cleanup_queue.not_before, excluded.not_before),
+        now() + interval '15 minutes'
+      ),
       attempts = 0,
       last_error = NULL;
   END IF;
@@ -1641,7 +1672,10 @@ BEGIN
       WHEN storage_cleanup_queue.org_id IS DISTINCT FROM excluded.org_id THEN excluded.artifact_uris
       ELSE ARRAY(SELECT DISTINCT unnest(storage_cleanup_queue.artifact_uris || excluded.artifact_uris))
     END,
-    not_before = greatest(storage_cleanup_queue.not_before, excluded.not_before),
+    not_before = least(
+      greatest(storage_cleanup_queue.not_before, excluded.not_before),
+      now() + interval '15 minutes'
+    ),
     attempts = 0,
     last_error = NULL;
   RETURN OLD;
@@ -1784,8 +1818,9 @@ BEGIN
          OR NEW.artifact_uris IS DISTINCT FROM OLD.artifact_uris
          OR NEW.reason IS DISTINCT FROM OLD.reason
          OR NEW.prefix_authorized IS DISTINCT FROM OLD.prefix_authorized
-         OR NEW.seg2_verified IS DISTINCT FROM OLD.seg2_verified THEN
-        RAISE EXCEPTION 'worker role cannot mutate storage_prefix cleanup authorization fields'
+         OR NEW.seg2_verified IS DISTINCT FROM OLD.seg2_verified
+         OR NEW.not_before > now() + interval '1 day' + interval '5 minutes' THEN
+        RAISE EXCEPTION 'worker role cannot mutate storage_prefix cleanup authorization fields or set unbounded not_before'
           USING ERRCODE = '55000';
       END IF;
     ELSE
@@ -1814,15 +1849,26 @@ BEGIN
         NEW.seg2_verified := OLD.seg2_verified OR seg2_is_verified;
       END IF;
     END IF;
-  ELSIF NEW.kind = 'storage_prefix'
-    AND (NEW.org_id IS DISTINCT FROM OLD.org_id
-      OR NEW.target IS DISTINCT FROM OLD.target
-      OR OLD.kind IS DISTINCT FROM 'storage_prefix'
-      OR (NOT coalesce(is_table_owner, false)
-        AND (NEW.prefix_authorized IS DISTINCT FROM OLD.prefix_authorized
-          OR NEW.seg2_verified IS DISTINCT FROM OLD.seg2_verified))) THEN
-    NEW.prefix_authorized := root_verified;
-    NEW.seg2_verified := seg2_is_verified;
+  ELSIF NEW.kind = 'storage_prefix' THEN
+    IF pg_trigger_depth() > 1 THEN
+      -- Trigger-originated ON CONFLICT merge by docslurp_app or owner (e.g. project/run deletion
+      -- colliding with a pre-existing unverified same-org row): upgrade flags from live DB evidence.
+      IF NEW.org_id IS DISTINCT FROM OLD.org_id THEN
+        NEW.prefix_authorized := root_verified;
+        NEW.seg2_verified := seg2_is_verified;
+      ELSE
+        NEW.prefix_authorized := OLD.prefix_authorized OR root_verified;
+        NEW.seg2_verified := OLD.seg2_verified OR seg2_is_verified;
+      END IF;
+    ELSIF NEW.org_id IS DISTINCT FROM OLD.org_id
+       OR NEW.target IS DISTINCT FROM OLD.target
+       OR OLD.kind IS DISTINCT FROM 'storage_prefix'
+       OR (NOT coalesce(is_table_owner, false)
+         AND (NEW.prefix_authorized IS DISTINCT FROM OLD.prefix_authorized
+           OR NEW.seg2_verified IS DISTINCT FROM OLD.seg2_verified)) THEN
+      NEW.prefix_authorized := root_verified;
+      NEW.seg2_verified := seg2_is_verified;
+    END IF;
   END IF;
 
   RETURN NEW;
@@ -2559,6 +2605,18 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'runtime role cannot clear documents.purged_at once set'
         USING ERRCODE = '23514';
+    END IF;
+
+    -- Worker roles can only stamp documents.purged_at on already-superseded documents
+    -- (blocking premature live-document tombstoning and vector-cleanup bypasses).
+    IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+       AND EXISTS (
+         SELECT o.id FROM old_rows o WHERE o.purged_at IS NULL AND o.superseded_at IS NULL
+         INTERSECT
+         SELECT n.id FROM new_rows n WHERE n.purged_at IS NOT NULL
+       ) THEN
+      RAISE EXCEPTION 'worker role can stamp documents.purged_at only on superseded documents'
+        USING ERRCODE = '55000';
     END IF;
 
     IF EXISTS (
@@ -3480,11 +3538,14 @@ BEGIN
       RETURN OLD;
     END IF;
 
-    IF OLD.artifacts_purged_at IS NULL OR OLD.org_id IS NULL THEN
+    IF OLD.artifacts_purged_at IS NULL THEN
       RETURN OLD;
     END IF;
     target_run_id := OLD.id;
-    target_org_id := OLD.org_id;
+    target_org_id := coalesce(OLD.org_id, (SELECT p.org_id FROM public.projects p WHERE p.id = OLD.project_id));
+    IF target_org_id IS NULL THEN
+      RETURN OLD;
+    END IF;
     target_project_id := OLD.project_id;
     target_creation_keys := OLD.creation_source_keys;
 
@@ -3495,11 +3556,14 @@ BEGIN
     WHERE run_id = OLD.id
       AND NOT source_materialization_blocked;
   ELSE
-    IF OLD.artifacts_purged_at IS NOT NULL OR NEW.artifacts_purged_at IS NULL OR NEW.org_id IS NULL THEN
+    IF OLD.artifacts_purged_at IS NOT NULL OR NEW.artifacts_purged_at IS NULL THEN
       RETURN NEW;
     END IF;
     target_run_id := NEW.id;
-    target_org_id := NEW.org_id;
+    target_org_id := coalesce(NEW.org_id, (SELECT p.org_id FROM public.projects p WHERE p.id = NEW.project_id));
+    IF target_org_id IS NULL THEN
+      RETURN NEW;
+    END IF;
     target_project_id := NEW.project_id;
     target_creation_keys := NEW.creation_source_keys;
   END IF;
@@ -3660,8 +3724,9 @@ BEGIN
     SELECT coalesce(r.artifacts, '{}'::jsonb), r.user_id, r.storage_prefix
       INTO run_artifacts, run_user_id, run_storage_prefix
     FROM public.project_runs r
+    LEFT JOIN public.projects p ON p.id = r.project_id
     WHERE r.id = NEW.run_id
-      AND r.org_id = NEW.org_id
+      AND coalesce(r.org_id, p.org_id) = NEW.org_id
       AND r.project_id = NEW.project_id
       AND r.artifacts_purged_at IS NOT NULL;
 
@@ -3692,7 +3757,7 @@ BEGIN
         SELECT DISTINCT d.user_id AS root
         FROM public.documents d
         WHERE d.run_id = NEW.run_id
-          AND d.org_id = NEW.org_id
+          AND (d.org_id IS NULL OR d.org_id = NEW.org_id)
           AND d.user_id IS NOT NULL
           AND public.docslurp_user_belongs_to_org(d.user_id, NEW.org_id)
       )
@@ -3742,11 +3807,11 @@ BEGIN
       (
         SELECT public.docslurp_normalize_storage_key_for_bucket(d.source_key, NEW.storage_bucket) AS k
         FROM public.documents d
-        WHERE d.run_id = NEW.run_id AND d.org_id = NEW.org_id AND d.source_key IS NOT NULL
+        WHERE d.run_id = NEW.run_id AND (d.org_id IS NULL OR d.org_id = NEW.org_id) AND d.source_key IS NOT NULL
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(d.parse_source_key, NEW.storage_bucket) AS k
         FROM public.documents d
-        WHERE d.run_id = NEW.run_id AND d.org_id = NEW.org_id AND d.parse_source_key IS NOT NULL
+        WHERE d.run_id = NEW.run_id AND (d.org_id IS NULL OR d.org_id = NEW.org_id) AND d.parse_source_key IS NOT NULL
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(a.value, NEW.storage_bucket) AS k
         FROM jsonb_each_text(CASE WHEN jsonb_typeof(run_artifacts) = 'object' THEN run_artifacts ELSE '{}'::jsonb END) AS a(key, value)
@@ -3758,12 +3823,12 @@ BEGIN
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(ds.artifact_uri, NEW.storage_bucket) AS k
         FROM public.document_run_stage_states ds
-        WHERE (ds.run_id = NEW.run_id OR ds.document_id IN (SELECT id FROM public.documents WHERE run_id = NEW.run_id AND org_id = NEW.org_id))
+        WHERE (ds.run_id = NEW.run_id OR ds.document_id IN (SELECT id FROM public.documents WHERE run_id = NEW.run_id AND (org_id IS NULL OR org_id = NEW.org_id)))
           AND ds.artifact_uri IS NOT NULL
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(ar.uri, NEW.storage_bucket) AS k
         FROM public.document_artifact_refs ar
-        WHERE ar.run_id = NEW.run_id OR ar.document_id IN (SELECT id FROM public.documents WHERE run_id = NEW.run_id AND org_id = NEW.org_id)
+        WHERE ar.run_id = NEW.run_id OR ar.document_id IN (SELECT id FROM public.documents WHERE run_id = NEW.run_id AND (org_id IS NULL OR org_id = NEW.org_id))
       )
     ) THEN
       RAISE EXCEPTION 'run_artifact_cleanup_queue authorized_keys contains a key not owned by purged run %', NEW.run_id

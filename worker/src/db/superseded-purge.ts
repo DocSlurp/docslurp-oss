@@ -1035,9 +1035,22 @@ type VectorLocation = { uri: string; table: string };
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
-/** True when a direct LanceDB target URI is safely anchored under `<lancedbRoot>/<orgId>/`. */
-function isOrgAnchoredLanceDbUri(lancedbRoot: string, orgId: string, uri: string): boolean {
-  if (!SAFE_ID.test(orgId)) return false;
+const CANONICAL_VECTOR_LEAF = /^vectors-([A-Za-z0-9._~%-]+)-([1-9][0-9]*)$/;
+
+/**
+ * True when a direct LanceDB target URI matches a canonical namespace anchored under
+ * `<lancedbRoot>/<orgId>/` (either project-scoped `<projectId>/vectors-<encodedModel>-<dim>`
+ * verified via `VectorNamespaceManager.getEmbeddingLocation` round-trip, or a legacy
+ * org-level `<leaf>` without traversal, query strings, fragments, or whitespace).
+ */
+function isOrgAnchoredLanceDbUri(
+  lancedbRoot: string,
+  orgId: string,
+  projectId: string,
+  uri: string,
+  table: string,
+): boolean {
+  if (!SAFE_ID.test(orgId) || !isLanceDbVectorTable(table)) return false;
   const trimmedRoot = lancedbRoot.trim().replace(/\/+$/, "");
   if (!trimmedRoot || !uri || uri !== uri.trim() || /[\x00-\x1f\x7f\\?#]/.test(uri)) return false;
   const prefix = `${trimmedRoot}/${orgId}/`;
@@ -1045,27 +1058,63 @@ function isOrgAnchoredLanceDbUri(lancedbRoot: string, orgId: string, uri: string
   const suffix = uri.slice(prefix.length);
   if (suffix.endsWith("/")) return false;
   const segs = suffix.split("/");
-  for (let i = 0; i < segs.length; i += 1) {
-    const raw = segs[i] ?? "";
-    if (!raw || raw === "." || raw === "..") return false;
-    // All directory segments before the final database leaf must be strict SAFE_IDs (zero percent-encoding).
-    if (i < segs.length - 1) {
-      if (!SAFE_ID.test(raw)) return false;
-      continue;
-    }
-    let decoded: string;
+  if (segs.length === 2) {
+    const [segProjectId, leaf] = segs as [string, string];
+    if (!SAFE_ID.test(segProjectId)) return false;
+    if (projectId && SAFE_ID.test(projectId) && segProjectId !== projectId) return false;
+    const match = CANONICAL_VECTOR_LEAF.exec(leaf);
+    if (!match) return false;
+    const [, encodedModel, dimRaw] = match;
+    if (!encodedModel || !dimRaw || /%25/i.test(encodedModel)) return false;
+    let decodedModel: string;
     try {
-      decoded = decodeURIComponent(raw);
+      decodedModel = decodeURIComponent(encodedModel);
     } catch {
       return false;
     }
-    if (!decoded || decoded === "." || decoded === ".." || /[\/\\\x00-\x1f\x7f?#]/.test(decoded)) {
+    const dim = Number(dimRaw);
+    if (
+      !decodedModel.trim()
+      || !Number.isSafeInteger(dim)
+      || dim < 1
+      || /[\x00-\x1f\x7f\\?#]/.test(decodedModel)
+      || /(^|[\/\\])\.\.?([\/\\]|$)/.test(decodedModel)
+    ) {
       return false;
     }
-    // Reject double-encoded or standalone dot-segment traversal in the leaf segment.
-    if (/(^|[\/\\])\.\.?([\/\\]|$)/.test(decoded)) return false;
+    try {
+      return VectorNamespaceManager.getEmbeddingLocation(trimmedRoot, orgId, segProjectId, decodedModel, dim, table).uri === uri;
+    } catch {
+      return false;
+    }
   }
-  return true;
+  if (segs.length === 1) {
+    const leaf = segs[0] ?? "";
+    if (SAFE_ID.test(leaf)) return true;
+    const match = CANONICAL_VECTOR_LEAF.exec(leaf);
+    if (!match) return false;
+    const [, encodedModel, dimRaw] = match;
+    if (!encodedModel || !dimRaw || /%25/i.test(encodedModel)) return false;
+    let decodedModel: string;
+    try {
+      decodedModel = decodeURIComponent(encodedModel);
+    } catch {
+      return false;
+    }
+    const dim = Number(dimRaw);
+    if (
+      !decodedModel.trim()
+      || !Number.isSafeInteger(dim)
+      || dim < 1
+      || /[\x00-\x1f\x7f\\?#]/.test(decodedModel)
+      || /(^|[\/\\])\.\.?([\/\\]|$)/.test(decodedModel)
+    ) {
+      return false;
+    }
+    const canonicalLeaf = `vectors-${encodeURIComponent(decodedModel).replace(/\./g, "%2E")}-${dim}`;
+    return leaf === canonicalLeaf;
+  }
+  return false;
 }
 
 /** A queued vector target in its project's LanceDB database; null when it cannot be resolved safely. */
@@ -1073,7 +1122,7 @@ function resolveVectorLocation(lancedbRoot: string, orgId: string, projectId: st
   if (target.backend !== "lancedb") return null;
   if ("uri" in target && target.uri && target.table) {
     if (!isLanceDbVectorTable(target.table)) return null;
-    if (!isOrgAnchoredLanceDbUri(lancedbRoot, orgId, target.uri)) return null;
+    if (!isOrgAnchoredLanceDbUri(lancedbRoot, orgId, projectId, target.uri, target.table)) return null;
     return { uri: target.uri, table: target.table };
   }
   if (!("embeddingModel" in target) || !SAFE_ID.test(orgId) || !SAFE_ID.test(projectId)) return null;
