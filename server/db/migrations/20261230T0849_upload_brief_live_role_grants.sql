@@ -12,7 +12,7 @@ BEGIN
 
     REVOKE ALL ON public.run_artifact_cleanup_queue FROM docslurp_worker;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.run_artifact_cleanup_queue TO docslurp_worker;
-    IF to_regclass('public.run_artifact_cleanup_queue_id_seq') IS NOT NULL THEN
+    IF pg_catalog.to_regclass('public.run_artifact_cleanup_queue_id_seq') IS NOT NULL THEN
       GRANT USAGE, SELECT ON SEQUENCE public.run_artifact_cleanup_queue_id_seq TO docslurp_worker;
     END IF;
 
@@ -28,7 +28,7 @@ BEGIN
     ) ON public.project_run_briefs TO docslurp_worker;
 
     REVOKE ALL ON public.project_run_brief_candidates FROM docslurp_worker;
-    IF to_regclass('public.project_run_brief_candidates_candidate_seq_seq') IS NOT NULL THEN
+    IF pg_catalog.to_regclass('public.project_run_brief_candidates_candidate_seq_seq') IS NOT NULL THEN
       REVOKE ALL ON SEQUENCE public.project_run_brief_candidates_candidate_seq_seq FROM docslurp_worker;
     END IF;
     GRANT DELETE ON public.project_run_brief_candidates TO docslurp_worker;
