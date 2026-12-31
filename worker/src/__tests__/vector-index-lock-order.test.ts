@@ -38,8 +38,9 @@ async function seed(pg: Sql) {
       values (100, ${runId}, ${org}, 'vilock-u1', ${project}, 'bulk-upload', 'processing', 'index', '{}', '{}')`;
   }
   for (const id of docIds) {
-    await pg`insert into documents (id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-      values (${id}, 'vilock-u1', ${project}, ${runIds[0]!}, ${`${id}.pdf`}, 'application/pdf', ${`k/${id}`}, 'processing', 3)`;
+    // In the run's organization: a stage starts only for a document whose organization is its run's.
+    await pg`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values (${id}, ${org}, 'vilock-u1', ${project}, ${runIds[0]!}, ${`${id}.pdf`}, 'application/pdf', ${`k/${id}`}, 'processing', 3)`;
   }
 }
 

@@ -45,6 +45,9 @@ beforeEach(async () => {
   await sql`delete from kg_nodes`;
   await sql`delete from kg_communities`;
   await sql`delete from project_runs`;
+  // A purged version's source key stays refused after its row is deleted. The delete triggers clear that record only
+  // for the tables' owner, and TEST_DATABASE_URL may name another role, as a deployment's runtime roles are.
+  await sql`delete from purged_source_keys where org_id = 'o1'`;
   // The delete triggers just enqueued cleanup for the rows above.
   await sql`delete from document_cleanup_queue`;
   await sql`delete from storage_cleanup_queue`;
