@@ -1035,7 +1035,7 @@ type VectorLocation = { uri: string; table: string };
 
 const SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
-const CANONICAL_VECTOR_LEAF = /^vectors-([A-Za-z0-9._~%-]+)-([1-9][0-9]*)$/;
+const CANONICAL_VECTOR_LEAF = /^vectors-([A-Za-z0-9._~%!'()*-]+)-([1-9][0-9]*)$/;
 
 /**
  * True when a direct LanceDB target URI matches a canonical namespace anchored under
@@ -1049,6 +1049,7 @@ function isOrgAnchoredLanceDbUri(
   projectId: string,
   uri: string,
   table: string,
+  requireProjectId = false,
 ): boolean {
   if (!SAFE_ID.test(orgId) || !isLanceDbVectorTable(table)) return false;
   const trimmedRoot = lancedbRoot.trim().replace(/\/+$/, "");
@@ -1061,7 +1062,11 @@ function isOrgAnchoredLanceDbUri(
   if (segs.length === 2) {
     const [segProjectId, leaf] = segs as [string, string];
     if (!SAFE_ID.test(segProjectId)) return false;
-    if (projectId && SAFE_ID.test(projectId) && segProjectId !== projectId) return false;
+    if (requireProjectId) {
+      if (!projectId || !SAFE_ID.test(projectId) || segProjectId !== projectId) return false;
+    } else if (projectId !== "" && (!SAFE_ID.test(projectId) || segProjectId !== projectId)) {
+      return false;
+    }
     const match = CANONICAL_VECTOR_LEAF.exec(leaf);
     if (!match) return false;
     const [, encodedModel, dimRaw] = match;
@@ -1118,11 +1123,17 @@ function isOrgAnchoredLanceDbUri(
 }
 
 /** A queued vector target in its project's LanceDB database; null when it cannot be resolved safely. */
-function resolveVectorLocation(lancedbRoot: string, orgId: string, projectId: string, target: VectorTarget): VectorLocation | null {
+function resolveVectorLocation(
+  lancedbRoot: string,
+  orgId: string,
+  projectId: string,
+  target: VectorTarget,
+  requireProjectId = false,
+): VectorLocation | null {
   if (target.backend !== "lancedb") return null;
   if ("uri" in target && target.uri && target.table) {
     if (!isLanceDbVectorTable(target.table)) return null;
-    if (!isOrgAnchoredLanceDbUri(lancedbRoot, orgId, projectId, target.uri, target.table)) return null;
+    if (!isOrgAnchoredLanceDbUri(lancedbRoot, orgId, projectId, target.uri, target.table, requireProjectId)) return null;
     return { uri: target.uri, table: target.table };
   }
   if (!("embeddingModel" in target) || !SAFE_ID.test(orgId) || !SAFE_ID.test(projectId)) return null;
@@ -1310,7 +1321,7 @@ async function cleanDeletedDocuments(
   const byTable = new Map<string, { location: VectorLocation; documentIds: Set<string>; purgeHistory: boolean }>();
   for (const row of vectorOwners) {
     for (const target of row.vector_targets) {
-      const location = resolveVectorLocation(options.lancedbRoot, row.org_id, row.project_id, target);
+      const location = resolveVectorLocation(options.lancedbRoot, row.org_id, row.project_id, target, true);
       if (!location || droppedTables.has(locationKey(location))) continue;
       const group = byTable.get(locationKey(location)) ?? { location, documentIds: new Set<string>(), purgeHistory: false };
       group.documentIds.add(row.document_id);
@@ -1330,7 +1341,7 @@ async function cleanDeletedDocuments(
   const summaries = new Map<string, { location: VectorLocation; documentIds: Set<string> }>();
   for (const row of rows) {
     for (const target of row.vector_targets) {
-      const chunks = resolveVectorLocation(options.lancedbRoot, row.org_id, row.project_id, target);
+      const chunks = resolveVectorLocation(options.lancedbRoot, row.org_id, row.project_id, target, true);
       if (!chunks) continue;
       const location = VectorNamespaceManager.summariesLocation(chunks);
       if (droppedTables.has(locationKey(location))) continue;

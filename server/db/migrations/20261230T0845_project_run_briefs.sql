@@ -786,6 +786,108 @@ BEGIN
 END;
 $$;
 --> statement-breakpoint
+-- Enforce `run_retention_days` on worker DELETE of `project_runs` and `documents` (named `a_*`
+-- so these BEFORE DELETE guards always fire alphabetically ahead of `documents_enqueue_cleanup`
+-- and `workspace_runs_enqueue_storage_cleanup`, preventing unauthorized worker row deletion or
+-- cleanup-queue smuggling on live un-expired runs).
+CREATE OR REPLACE FUNCTION public.enforce_worker_delete_project_run_retention()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  SELECT current_user = r.rolname
+    INTO is_table_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+  WHERE c.oid = 'public.project_runs'::regclass;
+
+  IF NOT coalesce(is_table_owner, false)
+     AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+    IF OLD.status NOT IN ('completed', 'failed')
+       OR NOT EXISTS (
+         SELECT 1
+         FROM public.projects p
+         WHERE p.id = OLD.project_id
+           AND p.run_retention_days IS NOT NULL
+           AND OLD.created_at < now() - make_interval(days => p.run_retention_days)
+       ) THEN
+      RAISE EXCEPTION 'worker role can delete project_runs only for terminal runs past project run_retention_days'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+
+  RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+CREATE OR REPLACE FUNCTION public.enforce_worker_delete_document_retention()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  -- Cascaded deletes from an already-validated parent delete (`DELETE FROM project_runs`) run at depth > 1.
+  IF pg_trigger_depth() > 1 THEN
+    RETURN OLD;
+  END IF;
+
+  SELECT current_user = r.rolname
+    INTO is_table_owner
+  FROM pg_catalog.pg_class c
+  JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+  WHERE c.oid = 'public.documents'::regclass;
+
+  IF NOT coalesce(is_table_owner, false)
+     AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+    IF OLD.run_id IS NULL
+       OR NOT EXISTS (
+         SELECT 1
+         FROM public.project_runs r
+         JOIN public.projects p ON p.id = r.project_id
+         WHERE r.id = OLD.run_id
+           AND r.status IN ('completed', 'failed')
+           AND p.run_retention_days IS NOT NULL
+           AND r.created_at < now() - make_interval(days => p.run_retention_days)
+       ) THEN
+      RAISE EXCEPTION 'worker role can delete documents only for terminal runs past project run_retention_days'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+
+  RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'a_enforce_worker_delete_project_run_retention'
+      AND tgrelid = 'public.project_runs'::regclass
+  ) THEN
+    CREATE TRIGGER a_enforce_worker_delete_project_run_retention
+      BEFORE DELETE ON public.project_runs
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_worker_delete_project_run_retention();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'a_enforce_worker_delete_document_retention'
+      AND tgrelid = 'public.documents'::regclass
+  ) THEN
+    CREATE TRIGGER a_enforce_worker_delete_document_retention
+      BEFORE DELETE ON public.documents
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_worker_delete_document_retention();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
 -- Block non-owner runtime roles from attaching stage state artifacts to an already artifact-purged run.
 CREATE OR REPLACE FUNCTION public.enforce_stage_state_run_not_purged()
 RETURNS trigger
@@ -1054,6 +1156,10 @@ CREATE INDEX IF NOT EXISTS upload_cleanup_owners_norm_sealed_idx
 CREATE INDEX IF NOT EXISTS document_artifact_refs_norm_uri_idx
   ON public.document_artifact_refs (public.docslurp_normalize_storage_key(uri))
   WHERE active;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS document_artifact_refs_run_id_idx
+  ON public.document_artifact_refs (run_id)
+  WHERE run_id IS NOT NULL;
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS document_run_stage_states_norm_uri_idx
   ON public.document_run_stage_states (public.docslurp_normalize_storage_key(artifact_uri))
@@ -1343,6 +1449,7 @@ AS $$
 DECLARE
   is_table_owner boolean;
   is_worker_role boolean;
+  resolved_org text;
 BEGIN
   IF TG_OP = 'INSERT' THEN
     IF pg_trigger_depth() <= 1 THEN
@@ -1378,32 +1485,41 @@ BEGIN
                     AND vi.dimension::text = vt.elem->>'dimension'
                     AND (NOT (vt.elem ? 'table') OR vt.elem->>'table' IN ('chunks', 'summaries'))
                 )
-           )
-           OR NOT EXISTS (
-             SELECT 1
-             FROM public.documents d
-             LEFT JOIN public.project_runs r ON r.id = d.run_id
-             LEFT JOIN public.projects p ON p.id = d.project_id
-             WHERE d.id = NEW.document_id
-               AND (
-                 r.artifacts_purged_at IS NOT NULL
-                 OR (d.purged_at IS NOT NULL AND d.superseded_at IS NOT NULL)
-                 OR (
-                   r.status IN ('completed', 'failed')
-                   AND p.artifact_retention_days IS NOT NULL
-                   AND r.created_at < now() - make_interval(days => p.artifact_retention_days)
-                 )
-               )
-               AND coalesce(NEW.org_id, '') IN (
-                 coalesce(d.org_id, r.org_id, ''),
-                 coalesce(d.org_id, r.org_id, p.org_id, '')
-               )
-               AND d.user_id IS NOT DISTINCT FROM NEW.user_id
-               AND d.project_id IS NOT DISTINCT FROM NEW.project_id
-               AND d.run_id IS NOT DISTINCT FROM NEW.run_id
-               AND d.source_key IS NOT DISTINCT FROM NEW.source_key
            ) THEN
-          RAISE EXCEPTION 'worker role direct document_cleanup_queue insert must be vector-only, bounded, and backed by a purged run or document'
+          RAISE EXCEPTION 'worker role direct document_cleanup_queue insert must be vector-only, bounded, and backed by an artifact-purged or expired terminal run'
+            USING ERRCODE = '55000';
+        END IF;
+
+        SELECT coalesce(d.org_id, r.org_id, p.org_id)
+          INTO resolved_org
+        FROM public.documents d
+        LEFT JOIN public.project_runs r ON r.id = d.run_id
+        LEFT JOIN public.projects p ON p.id = coalesce(d.project_id, r.project_id)
+        WHERE d.id = NEW.document_id
+          AND (
+            r.artifacts_purged_at IS NOT NULL
+            OR (
+              r.status IN ('completed', 'failed')
+              AND p.artifact_retention_days IS NOT NULL
+              AND r.created_at < now() - make_interval(days => p.artifact_retention_days)
+            )
+          )
+          AND d.user_id IS NOT DISTINCT FROM NEW.user_id
+          AND d.project_id IS NOT DISTINCT FROM NEW.project_id
+          AND d.run_id IS NOT DISTINCT FROM NEW.run_id
+          AND d.source_key IS NOT DISTINCT FROM NEW.source_key;
+
+        IF NOT FOUND OR resolved_org IS NULL OR length(btrim(resolved_org)) = 0 THEN
+          RAISE EXCEPTION 'worker role direct document_cleanup_queue insert must be vector-only, bounded, and backed by an artifact-purged or expired terminal run'
+            USING ERRCODE = '55000';
+        END IF;
+
+        -- Normalize blank org_id written by Release N-1 workers for legacy null-org runs/documents
+        -- before deriving user_root_authorized, while rejecting any mismatched explicit org_id.
+        IF coalesce(btrim(NEW.org_id), '') = '' THEN
+          NEW.org_id := resolved_org;
+        ELSIF NEW.org_id <> resolved_org THEN
+          RAISE EXCEPTION 'worker role direct document_cleanup_queue insert org_id does not match owning organization'
             USING ERRCODE = '55000';
         END IF;
       END IF;
@@ -1512,6 +1628,16 @@ BEGIN
   END IF;
 END;
 $$;
+--> statement-breakpoint
+-- Repair any pre-existing blank-org document_cleanup_queue rows enqueued by older workers for legacy null-org runs.
+UPDATE public.document_cleanup_queue dcq
+SET org_id = coalesce(d.org_id, r.org_id, p.org_id)
+FROM public.documents d
+LEFT JOIN public.project_runs r ON r.id = d.run_id
+LEFT JOIN public.projects p ON p.id = coalesce(d.project_id, r.project_id)
+WHERE dcq.document_id = d.id
+  AND coalesce(btrim(dcq.org_id), '') = ''
+  AND coalesce(d.org_id, r.org_id, p.org_id) IS NOT NULL;
 --> statement-breakpoint
 DO $$
 BEGIN
@@ -1695,13 +1821,6 @@ DECLARE
   root_verified boolean;
   seg2_is_verified boolean;
 BEGIN
-  IF TG_OP = 'INSERT' AND NEW.kind <> 'storage_prefix' THEN
-    RETURN NEW;
-  END IF;
-  IF TG_OP = 'UPDATE' AND OLD.kind <> 'storage_prefix' AND NEW.kind <> 'storage_prefix' THEN
-    RETURN NEW;
-  END IF;
-
   SELECT current_user = r.rolname
     INTO is_table_owner
   FROM pg_catalog.pg_class c
@@ -1710,6 +1829,38 @@ BEGIN
 
   is_worker_role := NOT coalesce(is_table_owner, false)
     AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT');
+
+  IF (TG_OP = 'INSERT' AND NEW.kind <> 'storage_prefix')
+     OR (TG_OP = 'UPDATE' AND OLD.kind <> 'storage_prefix' AND NEW.kind <> 'storage_prefix') THEN
+    IF is_worker_role AND pg_trigger_depth() <= 1 THEN
+      IF TG_OP = 'INSERT' THEN
+        IF NEW.kind IN ('vector_table', 'vector_prefix') THEN
+          RAISE EXCEPTION 'worker role cannot directly enqueue vector_table or vector_prefix cleanup rows'
+            USING ERRCODE = '55000';
+        END IF;
+        IF NEW.not_before > now() + interval '15 minutes' THEN
+          RAISE EXCEPTION 'worker role storage_cleanup_queue insert not_before exceeds maximum grace window'
+            USING ERRCODE = '55000';
+        END IF;
+      ELSE
+        IF NEW.kind IS DISTINCT FROM OLD.kind
+           OR NEW.org_id IS DISTINCT FROM OLD.org_id
+           OR NEW.target IS DISTINCT FROM OLD.target
+           OR NEW.reason IS DISTINCT FROM OLD.reason
+           OR (
+             NEW.not_before > now() + interval '1 day' + interval '5 minutes'
+             AND NOT (
+               OLD.kind = 'upload_original'
+               AND NEW.last_error = 'Original upload ownership cannot be verified'
+             )
+           ) THEN
+          RAISE EXCEPTION 'worker role cannot mutate storage_cleanup_queue identity fields or set unbounded not_before'
+            USING ERRCODE = '55000';
+        END IF;
+      END IF;
+    END IF;
+    RETURN NEW;
+  END IF;
 
   target_root := split_part(coalesce(NEW.target, ''), '/', 1);
   target_seg2 := split_part(coalesce(NEW.target, ''), '/', 2);
@@ -2553,14 +2704,14 @@ DECLARE
   batch_size integer;
   has_violation boolean;
 BEGIN
-  -- Fast O(N) exit via HashSetOp Except when no source/parse/ownership/link column changed.
+  -- Fast O(N) exit via HashSetOp Except when no source/parse/ownership/link/superseded column changed.
   IF NOT EXISTS (
-    SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key, n.purged_at, n.source_materialization_blocked, n.run_id,
+    SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key, n.superseded_at, n.purged_at, n.source_materialization_blocked, n.run_id,
            n.reused_from_document_id, n.deduped_from_document_id, n.previous_version_id,
            n.superseded_by_document_id, n.reindex_of
     FROM new_rows n
     EXCEPT
-    SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key, o.purged_at, o.source_materialization_blocked, o.run_id,
+    SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key, o.superseded_at, o.purged_at, o.source_materialization_blocked, o.run_id,
            o.reused_from_document_id, o.deduped_from_document_id, o.previous_version_id,
            o.superseded_by_document_id, o.reindex_of
     FROM old_rows o
@@ -2579,12 +2730,12 @@ BEGIN
   -- against any key, purged_at, or run reassignment even by the owner.
   IF coalesce(is_table_owner, false)
      AND NOT EXISTS (
-       SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key, n.purged_at, n.run_id,
+       SELECT n.id, n.org_id, n.user_id, n.project_id, n.source_key, n.parse_source_key, n.superseded_at, n.purged_at, n.run_id,
               n.reused_from_document_id, n.deduped_from_document_id, n.previous_version_id,
               n.superseded_by_document_id, n.reindex_of
        FROM new_rows n
        EXCEPT
-       SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key, o.purged_at, o.run_id,
+       SELECT o.id, o.org_id, o.user_id, o.project_id, o.source_key, o.parse_source_key, o.superseded_at, o.purged_at, o.run_id,
               o.reused_from_document_id, o.deduped_from_document_id, o.previous_version_id,
               o.superseded_by_document_id, o.reindex_of
        FROM old_rows o
@@ -2605,6 +2756,52 @@ BEGIN
     ) THEN
       RAISE EXCEPTION 'runtime role cannot clear documents.purged_at once set'
         USING ERRCODE = '23514';
+    END IF;
+
+    -- Worker roles cannot forge, backdate, or clear documents.superseded_at:
+    -- direct worker writes (`pg_trigger_depth() <= 1`) are limited strictly to retiring temporary
+    -- partial-backfill versions (`adoptBackfillDocuments`), never live full documents.
+    IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+       AND EXISTS (
+         SELECT o.id, o.superseded_at FROM old_rows o
+         EXCEPT
+         SELECT n.id, n.superseded_at FROM new_rows n
+       ) THEN
+      IF EXISTS (
+        SELECT o.id, o.superseded_at FROM old_rows o WHERE o.superseded_at IS NOT NULL
+        EXCEPT
+        SELECT n.id, n.superseded_at FROM new_rows n WHERE n.superseded_at IS NOT NULL
+      ) THEN
+        RAISE EXCEPTION 'worker role cannot clear or mutate documents.superseded_at once set'
+          USING ERRCODE = '55000';
+      END IF;
+
+      IF pg_trigger_depth() <= 1 THEN
+        IF (
+          SELECT count(*)
+          FROM old_rows o
+          JOIN new_rows n ON n.id = o.id
+          WHERE o.superseded_at IS NULL
+            AND n.superseded_at IS NOT NULL
+            AND NOT (
+              n.superseded_at >= now() - interval '5 minutes'
+              AND n.superseded_at <= now() + interval '5 minutes'
+              AND n.canonical_id IS NULL
+              AND o.indexing_mode <> 'full'
+              AND EXISTS (
+                SELECT 1
+                FROM public.project_runs r
+                WHERE r.id = o.run_id
+                  AND r.kind = 'full-index'
+                  AND jsonb_typeof(r.pipeline -> 'stageSubset') = 'array'
+                  AND jsonb_array_length(r.pipeline -> 'stageSubset') > 0
+              )
+            )
+        ) > 0 THEN
+          RAISE EXCEPTION 'worker role can directly set documents.superseded_at only when retiring a partial-backfill temporary document'
+            USING ERRCODE = '55000';
+        END IF;
+      END IF;
     END IF;
 
     -- Worker roles can only stamp documents.purged_at on already-superseded documents
@@ -3721,6 +3918,11 @@ DECLARE
   run_storage_prefix text;
 BEGIN
   IF TG_OP = 'INSERT' THEN
+    IF NEW.not_before > now() + interval '15 minutes' THEN
+      RAISE EXCEPTION 'run_artifact_cleanup_queue not_before exceeds maximum insert grace window'
+        USING ERRCODE = '55000';
+    END IF;
+
     SELECT coalesce(r.artifacts, '{}'::jsonb), r.user_id, r.storage_prefix
       INTO run_artifacts, run_user_id, run_storage_prefix
     FROM public.project_runs r
@@ -3799,19 +4001,26 @@ BEGIN
       END IF;
     END IF;
 
-    -- O(N) HashSetOp Except verifying every authorized key is actually owned by this purged run.
+    -- O(N) HashSetOp Except verifying every authorized key is actually owned by this purged run,
+    -- using separate indexed UNION branches (zero sequential scans on stage states or artifact refs).
     IF EXISTS (
+      WITH run_docs AS (
+        SELECT d.id, d.source_key, d.parse_source_key
+        FROM public.documents d
+        WHERE d.run_id = NEW.run_id
+          AND (d.org_id IS NULL OR d.org_id = NEW.org_id)
+      )
       SELECT req.k
       FROM unnest(NEW.authorized_keys) AS req(k)
       EXCEPT
       (
         SELECT public.docslurp_normalize_storage_key_for_bucket(d.source_key, NEW.storage_bucket) AS k
-        FROM public.documents d
-        WHERE d.run_id = NEW.run_id AND (d.org_id IS NULL OR d.org_id = NEW.org_id) AND d.source_key IS NOT NULL
+        FROM run_docs d
+        WHERE d.source_key IS NOT NULL
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(d.parse_source_key, NEW.storage_bucket) AS k
-        FROM public.documents d
-        WHERE d.run_id = NEW.run_id AND (d.org_id IS NULL OR d.org_id = NEW.org_id) AND d.parse_source_key IS NOT NULL
+        FROM run_docs d
+        WHERE d.parse_source_key IS NOT NULL
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(a.value, NEW.storage_bucket) AS k
         FROM jsonb_each_text(CASE WHEN jsonb_typeof(run_artifacts) = 'object' THEN run_artifacts ELSE '{}'::jsonb END) AS a(key, value)
@@ -3823,12 +4032,20 @@ BEGIN
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(ds.artifact_uri, NEW.storage_bucket) AS k
         FROM public.document_run_stage_states ds
-        WHERE (ds.run_id = NEW.run_id OR ds.document_id IN (SELECT id FROM public.documents WHERE run_id = NEW.run_id AND (org_id IS NULL OR org_id = NEW.org_id)))
-          AND ds.artifact_uri IS NOT NULL
+        WHERE ds.run_id = NEW.run_id AND ds.artifact_uri IS NOT NULL
+        UNION
+        SELECT public.docslurp_normalize_storage_key_for_bucket(ds.artifact_uri, NEW.storage_bucket) AS k
+        FROM run_docs rd
+        JOIN public.document_run_stage_states ds ON ds.document_id = rd.id
+        WHERE ds.artifact_uri IS NOT NULL
         UNION
         SELECT public.docslurp_normalize_storage_key_for_bucket(ar.uri, NEW.storage_bucket) AS k
         FROM public.document_artifact_refs ar
-        WHERE ar.run_id = NEW.run_id OR ar.document_id IN (SELECT id FROM public.documents WHERE run_id = NEW.run_id AND (org_id IS NULL OR org_id = NEW.org_id))
+        WHERE ar.run_id = NEW.run_id
+        UNION
+        SELECT public.docslurp_normalize_storage_key_for_bucket(ar.uri, NEW.storage_bucket) AS k
+        FROM run_docs rd
+        JOIN public.document_artifact_refs ar ON ar.document_id = rd.id
       )
     ) THEN
       RAISE EXCEPTION 'run_artifact_cleanup_queue authorized_keys contains a key not owned by purged run %', NEW.run_id
@@ -3838,7 +4055,8 @@ BEGIN
     RETURN NEW;
   END IF;
 
-  -- UPDATE: freeze identity, tenant scope, bucket, and authorized_keys; allow pending_keys only to shrink.
+  -- UPDATE: freeze identity, tenant scope, bucket, and authorized_keys; allow pending_keys only to shrink
+  -- and bound not_before to the maximum retry backoff window.
   IF NEW.id IS DISTINCT FROM OLD.id
      OR NEW.org_id IS DISTINCT FROM OLD.org_id
      OR NEW.project_id IS DISTINCT FROM OLD.project_id
@@ -3847,6 +4065,11 @@ BEGIN
      OR NEW.authorized_keys IS DISTINCT FROM OLD.authorized_keys
      OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
     RAISE EXCEPTION 'run_artifact_cleanup_queue authorization fields are immutable'
+      USING ERRCODE = '55000';
+  END IF;
+
+  IF NEW.not_before > now() + interval '1 hour' + interval '5 minutes' THEN
+    RAISE EXCEPTION 'run_artifact_cleanup_queue not_before exceeds maximum retry backoff'
       USING ERRCODE = '55000';
   END IF;
 

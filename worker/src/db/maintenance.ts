@@ -1112,6 +1112,18 @@ export class Maintenance {
             `;
             if (!graphLock?.acquired) return false;
           }
+          // Lock the parent project with `FOR KEY SHARE NOWAIT` BEFORE locking run/document rows:
+          // guarantees canonical parent -> child lock order so concurrent `DELETE FROM projects`
+          // (whose BEFORE DELETE trigger upserts `storage_cleanup_queue` for legacy null-org runs)
+          // cannot deadlock with `deleteExpiredRuns`.
+          const [lockedProject] = await client<{ id: string }[]>`
+            select p.id
+            from projects p
+            where p.id = ${row.project_id}
+              and p.run_retention_days is not null
+            for key share of p nowait
+          `;
+          if (!lockedProject) return false;
           // Re-verify generation, retention cutoff, and active reuse under the run lock.
           const [lockedRun] = await client<{ id: string }[]>`
             select r.id
