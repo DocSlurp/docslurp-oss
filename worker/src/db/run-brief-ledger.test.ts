@@ -5379,9 +5379,10 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       });
       await tx`update summary_tree_jobs set status = 'completed', finished_at = now() where id = 'stj32-o1'`;
       const [beforeSettle] = await tx<Record<string, unknown>[]>`
-        select status, error, documents_ready, documents_skipped, documents_partial, nodes_built,
-          cursor, blocked_reason, resume_after, finished_at, started_at, last_attempt_at,
-          parked_since, park_count, lease_owner, lease_expires_at
+        select id, org_id, project_id, user_id, max_cost_cents, documents_total, estimate,
+          created_at, cancel_requested_at, status, error, documents_ready, documents_skipped,
+          documents_partial, nodes_built, cursor, blocked_reason, resume_after, finished_at,
+          started_at, last_attempt_at, parked_since, park_count, lease_owner, lease_expires_at
         from summary_tree_jobs where id = 'stj32-o1'
       `;
       // Security R33 #1: Mutating started_at/last_attempt_at/parked_since/park_count during terminal settlement is refused:
@@ -5397,12 +5398,13 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         tx.savepoint((sp) => sp`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5, park_count = 0 where id = 'stj32-o1'`),
       ).rejects.toMatchObject({ code: "55000" });
-      // Valid late outstanding-call settlement succeeds and leaves the full non-accounting record identical:
+      // Valid late outstanding-call settlement succeeds and leaves all 25 non-accounting fields identical:
       await tx`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5 where id = 'stj32-o1'`;
       const [afterSettle] = await tx<Record<string, unknown>[]>`
-        select status, error, documents_ready, documents_skipped, documents_partial, nodes_built,
-          cursor, blocked_reason, resume_after, finished_at, started_at, last_attempt_at,
-          parked_since, park_count, lease_owner, lease_expires_at
+        select id, org_id, project_id, user_id, max_cost_cents, documents_total, estimate,
+          created_at, cancel_requested_at, status, error, documents_ready, documents_skipped,
+          documents_partial, nodes_built, cursor, blocked_reason, resume_after, finished_at,
+          started_at, last_attempt_at, parked_since, park_count, lease_owner, lease_expires_at
         from summary_tree_jobs where id = 'stj32-o1'
       `;
       expect(afterSettle).toEqual(beforeSettle);
@@ -5537,6 +5539,109 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"redacted":true,"redactedPages":[],"scanComplete":true}}'::jsonb where id = 'd34-e2e3-redp'`),
       ).rejects.toMatchObject({ code: "55000" });
     });
+    // Round 35 regressions (Architect R34 #1-#3 + Adversarial R34-ADV-1..4):
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation, lease_expires_at, pipeline, monthly_reservation_cents)
+      values
+        ('r35_fi_nopii', 'o2', 'u2', 'p2', 'full-index', 'processing', 'page-embed', 'gen-35-np', now() + interval '5 minutes', '{"stageSubset":["page-embed"]}'::jsonb, 100),
+        ('r35_nopii_done', 'o2', 'u2', 'p2', 'ingest', 'completed', 'completed', 'gen-35-done', null, '{}'::jsonb, 100)
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, indexing_mode, page_count, canonical_id, reused_from_document_id, metadata)
+      values
+        ('d35-legacy-unm', 'o2', 'u2', 'p2', 'r32_pii_done', 'leg.pdf', 'application/pdf', 'u2/r32_pii_done/raw/leg.pdf', 'completed', 'map', 3, 'd35-legacy-unm', null, '{"pii":{"scope":"pages","withheldPages":[1],"withheldPageCount":1,"pageCount":3}}'::jsonb),
+        ('d35-map-retry', 'o2', 'u2', 'p2', 'r27_pii_act', 'ret.pdf', 'application/pdf', 'u2/r27_pii_act/raw/ret.pdf', 'processing', 'map', 3, 'd35-map-retry', null, '{}'::jsonb),
+        ('d35-cov-src', 'o2', 'u2', 'p2', 'r32_pii_done', 'cov.pdf', 'application/pdf', 'u2/r32_pii_done/raw/cov.pdf', 'completed', 'map', 2, 'd35-cov-src', null, '{"pii":{"scope":"none","scanPending":true,"scannedPages":[1]}}'::jsonb),
+        ('d35-cov-tmp', 'o2', 'u2', 'p2', 'r35_fi_nopii', 'cov.pdf', 'application/pdf', 'u2/r32_pii_done/raw/cov.pdf', 'processing', 'visual', 2, 'd35-cov-src', 'd35-cov-src', '{}'::jsonb),
+        ('d35-uncov-src', 'o2', 'u2', 'p2', 'r35_nopii_done', 'unc.pdf', 'application/pdf', 'u2/r35_nopii_done/raw/unc.pdf', 'completed', 'map', 2, 'd35-uncov-src', null, '{}'::jsonb),
+        ('d35-uncov-tmp', 'o2', 'u2', 'p2', 'r34_fi_bf', 'unc.pdf', 'application/pdf', 'u2/r35_nopii_done/raw/unc.pdf', 'processing', 'visual', 2, 'd35-uncov-src', 'd35-uncov-src', '{}'::jsonb),
+        ('d35-adv1-comp', 'o2', 'u2', 'p2', 'r27_pii_act', 'a1c.pdf', 'application/pdf', 'u2/r27_pii_act/raw/a1c.pdf', 'completed', 'map', 2, 'd35-adv1-comp', null, '{}'::jsonb),
+        ('d35-adv1-proc', 'o2', 'u2', 'p2', 'r27_pii_act', 'a1p.pdf', 'application/pdf', 'u2/r27_pii_act/raw/a1p.pdf', 'processing', 'map', 2, 'd35-adv1-proc', null, '{}'::jsonb),
+        ('d35-adv3-src', 'o2', 'u2', 'p2', 'r27_pii_act', 'a3s.pdf', 'application/pdf', 'u2/r27_pii_act/raw/a3s.pdf', 'completed', 'map', 2, 'd35-adv3-src', null, '{"pii":{"scope":"none","scanPending":true,"scannedPages":[1]}}'::jsonb),
+        ('d35-adv3-tmp', 'o2', 'u2', 'p2', 'r34_fi_bf', 'a3s.pdf', 'application/pdf', 'u2/r27_pii_act/raw/a3s.pdf', 'processing', 'visual', 2, 'd35-adv3-src', 'd35-adv3-src', '{"pii":{"scope":"none","scanPending":true,"scannedPages":[]}}'::jsonb),
+        ('d35-adv4-nonobj', 'o2', 'u2', 'p2', 'r32_pii_done', 'a4.pdf', 'application/pdf', 'u2/r32_pii_done/raw/a4.pdf', 'completed', 'visual', 1, 'd35-adv4-nonobj', null, '[]'::jsonb)
+    `;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token)
+      values ('r27_pii_act', 'd35-map-retry', 'document-map', 'processing', 2, 'tok-dm-2')
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Architect R34 #1: legacy unmarked completed map doc (no scanPending/scanComplete/scannedPages)
+      // on completed PII upload starts scan coverage at [2] while retaining page 1 withholding:
+      await tx.savepoint(async (sp) => {
+        await recordDeferredPiiMatch(sp as never, "d35-legacy-unm", {
+          pages: new Map(), action: "block_indexing", runId: "r32_pii_done", pageCount: 3, sourceUri: "",
+          scan: { pages: new Set([2]), reset: false },
+        });
+        const [leg] = await sp<{ pii: { withheldPages?: number[]; scanPending?: boolean; scannedPages?: number[] } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd35-legacy-unm'
+        `;
+        expect(leg?.pii.withheldPages).toEqual([1]);
+        expect(leg?.pii.scanPending).toBe(true);
+        expect(leg?.pii.scannedPages).toEqual([2]);
+      });
+      // Architect R34 #2: active document-map retry on processing doc transitions empty -> scanComplete -> scanPending([2]):
+      await tx.savepoint(async (sp) => {
+        await recordDeferredPiiMatch(sp as never, "d35-map-retry", {
+          pages: new Map(), action: "block_indexing", runId: "r27_pii_act", pageCount: 3, sourceUri: "",
+          scan: { pages: new Set([1, 2, 3]), reset: true },
+        });
+        const [full] = await sp<{ pii: { scanComplete?: boolean } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd35-map-retry'
+        `;
+        expect(full?.pii.scanComplete).toBe(true);
+        await recordDeferredPiiMatch(sp as never, "d35-map-retry", {
+          pages: new Map(), action: "block_indexing", runId: "r27_pii_act", pageCount: 3, sourceUri: "",
+          scan: { pages: new Set([2]), reset: true },
+        });
+        const [reduced] = await sp<{ pii: { scanPending?: boolean; scannedPages?: number[]; scanComplete?: boolean } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd35-map-retry'
+        `;
+        expect(reduced?.pii.scanPending).toBe(true);
+        expect(reduced?.pii.scannedPages).toEqual([2]);
+        expect(reduced?.pii.scanComplete).toBeUndefined();
+      });
+      // Architect R34 #3: mode-only backfill adoption passes when source policy covers target (PII -> non-PII),
+      // and refuses when source policy does NOT cover target (non-PII -> PII):
+      await tx.savepoint(async (sp) => {
+        const adopted = await adoptBackfillDocuments(sp as unknown as postgres.Sql, "r35_fi_nopii", {
+          DOCSLURP_DEFERRED_PROFILES: "1",
+        });
+        expect(adopted).toEqual(["d35-cov-tmp"]);
+        const [src] = await sp<{ indexing_mode: string }[]>`select indexing_mode from documents where id = 'd35-cov-src'`;
+        expect(src?.indexing_mode).toBe("visual");
+      });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set indexing_mode = 'visual' where id = 'd35-uncov-src'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R34-ADV-1: empty metadata '{}' on active PII run (completed or processing without document-map) refused:
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"none","scanComplete":true}}'::jsonb where id = 'd35-adv1-comp'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"none","scanComplete":true}}'::jsonb where id = 'd35-adv1-proc'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R34-ADV-3: empty-scannedPages backfill temp cannot promote source to scanComplete or corrupt scannedPages:
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"none","scanComplete":true}}'::jsonb where id = 'd35-adv3-src'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"none","scanPending":true,"scannedPages":[1,2]}}'::jsonb where id = 'd35-adv3-src'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R34-ADV-4: fail-closed non-object metadata ('[]') cannot be wiped to '{}', nor written by worker:
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{}'::jsonb where id = 'd35-adv4-nonobj'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '[]'::jsonb where id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`delete from document_run_stage_states where document_id = 'd35-map-retry'`;
+    await sql`delete from documents where id in ('d35-legacy-unm', 'd35-map-retry', 'd35-cov-src', 'd35-cov-tmp', 'd35-uncov-src', 'd35-uncov-tmp', 'd35-adv1-comp', 'd35-adv1-proc', 'd35-adv3-src', 'd35-adv3-tmp', 'd35-adv4-nonobj')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d35-legacy-unm', 'd35-map-retry', 'd35-cov-src', 'd35-cov-tmp', 'd35-uncov-src', 'd35-uncov-tmp', 'd35-adv1-comp', 'd35-adv1-proc', 'd35-adv3-src', 'd35-adv3-tmp', 'd35-adv4-nonobj')`;
+    await sql`delete from project_runs where id in ('r35_fi_nopii', 'r35_nopii_done')`;
+    await sql`delete from storage_cleanup_queue where target in ('u2/r35_fi_nopii/', 'u2/r35_nopii_done/')`;
     await sql`delete from document_summary_tree_nodes where id = 'n34-ord'`;
     await sql`delete from documents where id in ('d34-map-prog', 'd34-map-bf-src', 'd34-map-bf-tmp', 'd34-map-act-pend', 'd34-p1-unmarked', 'd34-p2-badtype', 'd34-p3-empty', 'd34-p4-nonewp', 'd34-e2e3-redp')`;
     await sql`delete from document_cleanup_queue where document_id in ('d34-map-prog', 'd34-map-bf-src', 'd34-map-bf-tmp', 'd34-map-act-pend', 'd34-p1-unmarked', 'd34-p2-badtype', 'd34-p3-empty', 'd34-p4-nonewp', 'd34-e2e3-redp')`;
