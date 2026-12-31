@@ -1568,7 +1568,7 @@ export class VisionExtractStage implements Stage {
         // image's alternative is its rows flattened into lines.
         const rebuilt = await readVisionRegionTable(table, this.runner, signal, {
           padShortRows: region.source !== "text" || !pageHoldsAnyTable(existing),
-          ...(region.source === "text" ? { sourceTables: () => htmlTables(existing) } : {}),
+          ...(region.source === "text" ? { sourceTables: () => htmlTables(existing), joinSymbolColumns: false } : {}),
           // Content-free: the reason and the table's row shape (cell kinds and spans, never its text).
           onRefused: ({ reason, shape }) => console.log(`[table-region] document=${document.id} page=${pageNumber} ` +
             `source=${region.source ?? "none"} refused=${reason}${shape ? ` shape=${shape.slice(0, 1500)}` : ""}`),

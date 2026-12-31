@@ -46,6 +46,7 @@ import { readGuestResultText } from "../lib/guest-result.js";
 import { escapeMarkdownCellText } from "@docslurp/shared";
 
 import { corroborateTableIdentifiers } from "../lib/table-region-identifiers.js";
+import { alignHeaderSpans, joinSymbolColumns, repairTableStructure } from "../lib/table-structure-repair.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import type { CommandRunner } from "../tools/runner.js";
 import { resolveScriptsDir } from "../tools/scripts-dir.js";
@@ -120,6 +121,8 @@ export interface VisionTableStats {
   vmMs: number; vmCalls: number;
   /** Empty cells filled from the page's text layer (fillCoveredCells): text the image does not show, such as under a box. */
   coveredCellsFilled?: number;
+  /** Structure repairs the rows themselves corroborated (lib/table-structure-repair.ts): spans, symbol columns, splits. */
+  structureRepairs?: number;
 }
 const emptyStats = (): VisionTableStats => ({ pages: 0, tables: 0, spansDropped: 0, gfm: 0, textFallback: 0, escapedPages: 0, rawRegions: 0, rawReasons: {}, vmMs: 0, vmCalls: 0 });
 const RAW_REASONS = new Set<string>(VISION_TABLE_RAW_REASONS);
@@ -362,8 +365,9 @@ function renderExactTable(rows: VisionTableRow[]): string | null {
 
 /**
  * A region table's rows as markup: exactly as read when every row of both sections fills the same width, else with the
- * header slips a read makes repaired (repairRegionRows) when that makes it exact. With `padShortRows`, a table still
- * uneven has its short rows closed with empty cells at their end (renderSections). The refusal is the as-read one.
+ * header slips a read makes repaired (repairRegionRows, then alignHeaderSpans) when that makes it exact. With
+ * `padShortRows`, a table still uneven has its short rows closed with empty cells at their end (renderSections). The
+ * refusal is the as-read one.
  */
 function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean):
   { rows: VisionTableRow[]; markup: string; padded: boolean; repaired?: true } | { refused: RegionTableRefusal } {
@@ -372,6 +376,13 @@ function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean):
   const repaired = repairRegionRows(rows);
   if (repaired) {
     const rendered = renderSections(repaired, false);
+    if (!("refused" in rendered)) return { ...rendered, repaired: true };
+  }
+  // A header span past the width every body row agrees on is shortened before any row is closed with empty cells.
+  for (const candidate of repaired ? [repaired, rows] : [rows]) {
+    const aligned = alignHeaderSpans(candidate);
+    if (!aligned) continue;
+    const rendered = renderSections(aligned, false);
     if (!("refused" in rendered)) return { ...rendered, repaired: true };
   }
   if (!padShortRows) return exact;
@@ -567,34 +578,6 @@ export function regionTableShape(rows: VisionTableRow[]): string {
   return `w${width} ${described.join(" ")}${rows.length > SHAPE_MAX_ROWS ? ` +${rows.length - SHAPE_MAX_ROWS}` : ""}`;
 }
 
-/**
- * A grouped heading sometimes spans down into its own subheadings. Do not
- * widen every body row to accommodate it. Only shorten the single offending
- * span when both explicit header widths and every body row agree, including
- * the case where a previous renderer already added trailing blank cells.
- */
-function alignGroupedHeader(rows: VisionTableRow[]): VisionTableRow[] {
-  const [top, labels, ...body] = rows;
-  if (!top?.head || !labels?.head || body.length < 3 || body.some(row => row.head)) return rows;
-  const width = labels.cells.length;
-  if (width < 4 || width > MAX_COLUMNS || !labels.cells.every(c => c.h && c.rs === 1 && c.cs === 1 && !isBlankCell(c))) return rows;
-  const groups = top.cells.filter(c => c.rs !== 1);
-  const group = groups[0];
-  if (groups.length !== 1 || !group || group.rs !== 2 || group.cs < 2 || group.cs >= width) return rows;
-  const padded = top.cells.slice(-group.cs).every(isBlankCell);
-  const headings = padded ? top.cells.slice(0, -group.cs) : top.cells;
-  if (headings.length < 2 || headings.some(c => !c.h || isBlankCell(c)) ||
-      headings.reduce((n, c) => n + c.cs, 0) !== width) return rows;
-  if (padded && top.cells.slice(-group.cs).some(c => c.rs !== 1 || c.cs !== 1)) return rows;
-  if (!body.every(({ cells }) => cells.length === width + (padded ? group.cs : 0) &&
-      cells.every(c => c.cs === 1 && c.rs === 1) && cells.slice(width).every(isBlankCell) &&
-      !isBlankCell(cells[width - 1]!))) return rows;
-  return [
-    { ...top, cells: headings.map(c => c === group ? { ...c, rs: 1 } : c) }, labels,
-    ...body.map(row => ({ ...row, cells: row.cells.slice(0, width) })),
-  ];
-}
-
 function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
   if (rows.some((row) => row.cells.length === 0)) {
     const exact = renderExactTable(rows);
@@ -672,7 +655,10 @@ function renderPage(text: string, result: VisionTablePageResult, stats: VisionTa
         rows = covered.rows;
         if (covered.filled) stats.coveredCellsFilled = (stats.coveredCellsFilled ?? 0) + covered.filled;
       }
-      const table = renderTable(alignGroupedHeader(rows), stats);
+      // One read table may be several printed side by side: each is rendered as its own table, in reading order.
+      const { tables, repairs } = repairTableStructure(rows);
+      if (repairs.length) stats.structureRepairs = (stats.structureRepairs ?? 0) + repairs.length;
+      const table = tables.map((part) => renderTable(part, stats)).filter(Boolean).join("\n\n");
       const extra = segment.extra.map(inertText).filter(Boolean).join("\n\n");
       block = [table, extra].filter(Boolean).join("\n\n");
     }
@@ -861,6 +847,11 @@ export async function readVisionRegionTable(
     padShortRows?: boolean;
     /** Same-page text-layer grid, only consulted for ambiguous continuation geometry. */
     sourceTables?: () => string[];
+    /**
+     * Join a currency symbol read as its own column to its amounts (joinSymbolColumns). On by default; off where the
+     * read is next compared cell by cell with the page's own text-layer table.
+     */
+    joinSymbolColumns?: boolean;
     /** Called once when no table is kept: the reason and, for a table whose rows were read, its shape (regionTableShape). */
     onRefused?: (refusal: { reason: RegionTableRefusal; shape?: string }) => void;
   } = {},
@@ -910,6 +901,11 @@ export async function readVisionRegionTable(
       }
     }
     if ("refused" in rendered) return refuse(rendered.refused, regionTableShape(rows));
+    const joined = options.joinSymbolColumns === false ? null : joinSymbolColumns(rendered.rows);
+    const rejoined = joined ? renderSections(joined, false) : null;
+    if (rejoined && !("refused" in rejoined)) {
+      return { rows: rejoined.rows, markup: rejoined.markup, ...(rendered.padded ? { padded: true as const } : {}), repaired: true };
+    }
     return {
       rows: rendered.rows, markup: rendered.markup,
       ...(rendered.padded ? { padded: true as const } : {}), ...(rendered.repaired ? { repaired: true as const } : {}),

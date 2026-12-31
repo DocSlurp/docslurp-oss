@@ -13,7 +13,7 @@ vi.mock("./vision-tables-guest.js", async (importOriginal) => {
 });
 
 import * as guestModule from "./vision-tables-guest.js";
-import { normalizedNativeTables, readVisionRegionTable, renderVisionTablePages, sanitizeVisionPageTables } from "./vision-tables-vm.js";
+import { normalizedNativeTables, readVisionRegionTable, renderVisionTablePages, sanitizeVisionPageTables, type VisionTableStats } from "./vision-tables-vm.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 import { reconstructRasterTable } from "../routing/raster-table.js";
 import type { ExecutorDeps } from "../routing/executors/types.js";
@@ -229,6 +229,43 @@ describe("raster table reconstruction from seeded bounds", () => {
       const started = Date.now();
       expect(await read(wide)).toBeNull();
       expect(Date.now() - started).toBeLessThan(3000);
+    });
+  });
+
+  describe("structure the rows corroborate is repaired in a region read", () => {
+    const body = ["1|9|H100|40|$1", "10|49|H100|36|$4", "50|99|H100|31|$9"]
+      .map((row) => `<tr>${row.split("|").map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("");
+    const grouped = '<table><thead><tr><th rowspan="2" colspan="2">Units ordered</th><th colspan="3">Price per unit</th></tr>' +
+      `<tr><th>From</th><th>To</th><th>GPU</th><th>Unit</th><th>Freight</th></tr></thead><tbody>${body}</tbody></table>`;
+
+    it.each([false, true])("a group spanning down into its own sublabels is ended at its row, never padded (padShortRows=%s)", async (padShortRows) => {
+      const result = await readVisionRegionTable(grouped, vmRunner(), undefined, { padShortRows });
+      expect(result?.repaired).toBe(true);
+      expect(result?.padded).toBeUndefined();
+      expect(result?.markup).toContain('<tr><th colspan="2">Units ordered</th><th colspan="3">Price per unit</th></tr>');
+      expect(result?.markup).not.toContain("<td></td>");
+      expect(result?.rows.slice(2).map((row) => row.cells.map((cell) => cell.t).join("|"))).toEqual(["1|9|H100|40|$1", "10|49|H100|36|$4", "50|99|H100|31|$9"]);
+    });
+
+    it("an uncorroborated header is still refused, or closed with empty cells when asked", async () => {
+      const short = grouped.replace("<th>To</th>", "");
+      expect(await readVisionRegionTable(short, vmRunner())).toBeNull();
+      const padded = await readVisionRegionTable(short, vmRunner(), undefined, { padShortRows: true });
+      expect(padded?.padded).toBe(true);
+      expect(padded?.markup).toContain('rowspan="2"');
+    });
+
+    it("a currency symbol column is joined to its amounts unless the caller compares cells with a text layer", async () => {
+      const table = '<table><thead><tr><th>Shipping manifest</th><th colspan="2">Declared</th></tr></thead><tbody>' +
+        "<tr><td>Leather jackets (bulk)</td><td>$</td><td>4,395</td></tr><tr><td>H100 pallets</td><td></td><td>4,796</td></tr>" +
+        "<tr><td>Total</td><td>$</td><td>9,191</td></tr></tbody></table>";
+      const joined = await readVisionRegionTable(table, vmRunner());
+      expect(joined?.repaired).toBe(true);
+      expect(joined?.markup).toContain("<tr><td>Leather jackets (bulk)</td><td>$4,395</td></tr>");
+      expect(joined?.markup).toContain("<tr><th>Shipping manifest</th><th>Declared</th></tr>");
+      const kept = await readVisionRegionTable(table, vmRunner(), undefined, { joinSymbolColumns: false });
+      expect(kept?.repaired).toBeUndefined();
+      expect(kept?.markup).toContain("<td>$</td><td>4,395</td>");
     });
   });
 
@@ -481,6 +518,65 @@ describe("council round 3 (blocking): a shape-valid keep over table markup fails
     expect(render(fixed)).toBe(fixed);
     expect(render(page.replace("<th>Max</th>", ""))).toContain("rowspan");
     if (padded) expect(render(page.replace("<td></td>", "<td>99</td>"))).toContain("<td>99</td>");
+  });
+
+  it("narrows a column span the rows do not corroborate only before any row was closed with empty cells", () => {
+    const table = (closing: string) => '<table><thead><tr><th colspan="2">Fiscal year</th><th>Jackets</th><th>GPUs</th></tr></thead><tbody>' +
+      ["FY24", "FY25", "FY26"].map((year) => `<tr><td>${year}</td><td>40</td><td>9</td>${closing}</tr>`).join("") + "</tbody></table>";
+    const stats = { pages: 0, tables: 0, spansDropped: 0, gfm: 0, textFallback: 0, escapedPages: 0, rawRegions: 0, rawReasons: {}, vmMs: 0, vmCalls: 0 } as VisionTableStats;
+    const render = (html: string) => renderVisionTablePages([html], [guestModule.readVisionTables(html)], stats)[0]!;
+    const fixed = render(table(""));
+    expect(fixed).not.toContain("colspan");
+    expect(fixed).not.toContain("<td></td>");
+    expect(stats.structureRepairs).toBe(1);
+    expect(render(fixed)).toBe(fixed);
+    expect(render(table("<td></td>"))).toContain('colspan="2"');
+  });
+
+  it("joins a currency symbol column to its amounts and keeps every character", () => {
+    const page = '<table><thead><tr><th>Shipping manifest</th><th colspan="2">Declared</th><th colspan="2">Insured</th></tr></thead><tbody>' +
+      '<tr><td colspan="5">Quarter ended January 26</td></tr>' +
+      "<tr><td>Leather jackets (bulk)</td><td>$</td><td>4,395</td><td>$</td><td>435</td></tr>" +
+      "<tr><td>H100 pallets</td><td></td><td>4,796</td><td></td><td>825</td></tr>" +
+      "<tr><td>Returned risers</td><td></td><td>(143)</td><td></td><td>—</td></tr>" +
+      "<tr><td>Total</td><td>$</td><td>12,017</td><td>$</td><td>2,124</td></tr></tbody></table>";
+    const render = (html: string) => renderVisionTablePages([html], [guestModule.readVisionTables(html)])[0]!;
+    const fixed = render(page);
+    expect(fixed).toContain("<tr><th>Shipping manifest</th><th>Declared</th><th>Insured</th></tr>");
+    expect(fixed).toContain('<tr><td colspan="3">Quarter ended January 26</td></tr>');
+    expect(fixed).toContain("<tr><td>Leather jackets (bulk)</td><td>$4,395</td><td>$435</td></tr>");
+    expect(fixed).toContain("<tr><td>Returned risers</td><td>(143)</td><td>—</td></tr>");
+    const text = (html: string) => html.replace(/<[^>]+>|\s+/g, "");
+    expect(text(fixed)).toBe(text(page));
+    expect(render(fixed)).toBe(fixed);
+    // A label of its own over the symbol column keeps the column.
+    const labelled = page.replace('<th colspan="2">Declared</th>', "<th>Cur.</th><th>Declared</th>");
+    expect(render(labelled)).toContain("<td>$</td><td>4,395</td><td>$435</td>");
+  });
+
+  it("renders two tables read side by side as one as the tables they are", () => {
+    const page = "Order book\n\n<table><thead><tr><th>GPU orders</th><th>FY25</th><th>FY26</th><th>Jacket orders</th><th>FY25</th><th>FY26</th></tr></thead><tbody>" +
+      "<tr><td>H100</td><td>120</td><td>340</td><td>Classic black</td><td>12</td><td>14</td></tr>" +
+      "<tr><td>H200</td><td>60</td><td>410</td><td>Cropped</td><td>3</td><td>9</td></tr>" +
+      "<tr><td>Total</td><td>180</td><td>750</td><td></td><td></td><td></td></tr>" +
+      "<tr><td></td><td></td><td></td><td>Jacket returns</td><td>FY25</td><td>FY26</td></tr>" +
+      "<tr><td>Freight</td><td>8</td><td>11</td><td>Classic black</td><td>1</td><td>0</td></tr></tbody></table>\n\nSource: MVIDIA order desk";
+    const stats = { pages: 0, tables: 0, spansDropped: 0, gfm: 0, textFallback: 0, escapedPages: 0, rawRegions: 0, rawReasons: {}, vmMs: 0, vmCalls: 0 } as VisionTableStats;
+    const render = (html: string) => renderVisionTablePages([html], [guestModule.readVisionTables(html)], stats)[0]!;
+    const fixed = render(page);
+    expect(fixed.match(/<table>/g)).toHaveLength(3);
+    expect(stats.tables).toBe(3);
+    expect(fixed.startsWith("Order book\n\n<table>")).toBe(true);
+    expect(fixed.endsWith("</table>\n\nSource: MVIDIA order desk")).toBe(true);
+    expect(fixed).toContain("<tr><th>Jacket returns</th><th>FY25</th><th>FY26</th></tr>\n</thead>\n<tbody>\n<tr><td>Classic black</td><td>1</td><td>0</td></tr>");
+    expect(fixed).toContain("<tr><td>Total</td><td>180</td><td>750</td></tr>\n<tr><td>Freight</td><td>8</td><td>11</td></tr>");
+    expect(fixed).not.toContain("<td></td>");
+    const cells = (html: string) => [...html.matchAll(/<t[dh]>([^<]+)<\/t[dh]>/g)].map((match) => match[1]!).sort();
+    expect(cells(fixed)).toEqual(cells(page));
+    expect(render(fixed)).toBe(fixed);
+    // Halves that fill the same rows may be one table whose rows relate across it: left as read.
+    const even = page.replace(/<tr><td>Total.*<\/tr>(?=<\/tbody>)/, "");
+    expect(render(even).match(/<table>/g)).toHaveLength(1);
   });
 
   it("model cell text never becomes raw HTML on the GFM, raw-region or text paths", () => {
