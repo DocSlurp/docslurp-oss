@@ -46,6 +46,7 @@ import { readGuestResultText } from "../lib/guest-result.js";
 import { escapeMarkdownCellText } from "@docslurp/shared";
 
 import { corroborateTableIdentifiers } from "../lib/table-region-identifiers.js";
+import { alignHeaderSpans, joinSymbolColumns, repairTableStructure, splitSideBySideTables, type TableStructureRepair } from "../lib/table-structure-repair.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import type { CommandRunner } from "../tools/runner.js";
 import { resolveScriptsDir } from "../tools/scripts-dir.js";
@@ -87,8 +88,9 @@ const TABLE_FAMILY = /<(\/?(?:table|thead|tbody|tfoot|tr|th|td|caption|colgroup|
  * DocSlurp's reserved comment markers (`<!-- docslurp:visual … -->`, chart-export/markdown.ts) in model text, broken the
  * way the export's own backstop breaks them: text projections strip markers, so one inside a tag name would re-join it
  * after this check (council round 5 M3). Only the export, after this step, writes real markers.
+ * Linear: the optional slash owns the blanks after it, so no two blank runs are adjacent.
  */
-const RESERVED_MARKER = /<!--(?=[ \t]*\/?[ \t]*docslurp:)/gi;
+const RESERVED_MARKER = /<!--(?=[ \t]*(?:\/[ \t]*)?docslurp:)/gi;
 export const neutralizeReservedMarkers = (text: string) => /docslurp:/i.test(text) ? text.replace(RESERVED_MARKER, "<!\u200b--") : text;
 
 /** Fail-closed fallback: every table-family tag's `<` escaped, so the model's table renders as text. */
@@ -114,12 +116,22 @@ export function cleanCellText(text: string): string {
 }
 
 export interface VisionTableStats {
+  /** `tables` counts the tables rendered: a read split into the tables printed side by side counts each of them. */
   pages: number; tables: number; spansDropped: number; gfm: number; textFallback: number; escapedPages: number;
   /** Regions kept as their own escaped source because a rebuild would have cut text, by reason. */
   rawRegions: number; rawReasons: Partial<Record<VisionTableRawReason, number>>;
   vmMs: number; vmCalls: number;
   /** Empty cells filled from the page's text layer (fillCoveredCells): text the image does not show, such as under a box. */
   coveredCellsFilled?: number;
+  /** Structure repairs the rows themselves corroborated (lib/table-structure-repair.ts): spans, symbol columns, splits. */
+  structureRepairs?: number;
+  /** The same repairs by kind; the counts add up to `structureRepairs`. */
+  structureRepairKinds?: Partial<Record<TableStructureRepair, number>>;
+}
+const STRUCTURE_REPAIR_KINDS: readonly TableStructureRepair[] = ["header-span", "symbol-column", "side-by-side"];
+/** Structure repair counts for a log line (counts only, never cell text): `structureRepairs=3 header-span=1 symbol-column=2 side-by-side=0`. */
+export function formatStructureRepairs(stats: Pick<VisionTableStats, "structureRepairs" | "structureRepairKinds">): string {
+  return [`structureRepairs=${stats.structureRepairs ?? 0}`, ...STRUCTURE_REPAIR_KINDS.map((kind) => `${kind}=${stats.structureRepairKinds?.[kind] ?? 0}`)].join(" ");
 }
 const emptyStats = (): VisionTableStats => ({ pages: 0, tables: 0, spansDropped: 0, gfm: 0, textFallback: 0, escapedPages: 0, rawRegions: 0, rawReasons: {}, vmMs: 0, vmCalls: 0 });
 const RAW_REASONS = new Set<string>(VISION_TABLE_RAW_REASONS);
@@ -362,16 +374,24 @@ function renderExactTable(rows: VisionTableRow[]): string | null {
 
 /**
  * A region table's rows as markup: exactly as read when every row of both sections fills the same width, else with the
- * header slips a read makes repaired (repairRegionRows) when that makes it exact. With `padShortRows`, a table still
- * uneven has its short rows closed with empty cells at their end (renderSections). The refusal is the as-read one.
+ * header slips a read makes repaired (repairRegionRows, then alignHeaderSpans unless `alignSpans` is off) when that makes it exact. With
+ * `padShortRows`, a table still uneven has its short rows closed with empty cells at their end (renderSections). The
+ * refusal is the as-read one.
  */
-function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean):
+function renderRegionTable(rows: VisionTableRow[], padShortRows: boolean, alignSpans = true):
   { rows: VisionTableRow[]; markup: string; padded: boolean; repaired?: true } | { refused: RegionTableRefusal } {
   const exact = renderSections(rows, false);
   if (!("refused" in exact)) return exact;
   const repaired = repairRegionRows(rows);
   if (repaired) {
     const rendered = renderSections(repaired, false);
+    if (!("refused" in rendered)) return { ...rendered, repaired: true };
+  }
+  // A header span past the width every body row agrees on is shortened before any row is closed with empty cells.
+  for (const candidate of !alignSpans ? [] : repaired ? [repaired, rows] : [rows]) {
+    const aligned = alignHeaderSpans(candidate);
+    if (!aligned) continue;
+    const rendered = renderSections(aligned, false);
     if (!("refused" in rendered)) return { ...rendered, repaired: true };
   }
   if (!padShortRows) return exact;
@@ -591,6 +611,32 @@ function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
   return renderGfm(grid.width, grid.sections, grid.padded.map((s) => s.length));
 }
 
+const LINE_END = new Set(["\n", "\r", "\u2028", "\u2029"]);
+/**
+ * A raw region's text without the spaces and tabs at the edges of its lines or the newlines at its own edges. One pass:
+ * a pattern anchored at the end of a line rescans a long run of blanks inside one from each of its characters.
+ */
+function trimRawBlock(text: string): string {
+  const out: string[] = [];
+  let lineStart = 0;
+  for (let i = 0; i <= text.length; i++) {
+    if (i < text.length && !LINE_END.has(text[i]!)) continue;
+    let from = lineStart;
+    let to = i;
+    while (from < to && (text[from] === " " || text[from] === "\t")) from += 1;
+    while (to > from && (text[to - 1] === " " || text[to - 1] === "\t")) to -= 1;
+    out.push(text.slice(from, to));
+    if (i < text.length) out.push(text[i]!);
+    lineStart = i + 1;
+  }
+  const joined = out.join("");
+  let from = 0;
+  let to = joined.length;
+  while (from < to && joined[from] === "\n") from += 1;
+  while (to > from && joined[to - 1] === "\n") to -= 1;
+  return joined.slice(from, to);
+}
+
 /** Render one page from the guest's result; throws InvalidResult on any contract violation. */
 function renderPage(text: string, result: VisionTablePageResult, stats: VisionTableStats, textLayerText?: string | null): string {
   if (result === null) {
@@ -634,7 +680,7 @@ function renderPage(text: string, result: VisionTablePageResult, stats: VisionTa
       stats.rawRegions += 1;
       stats.rawReasons[segment.reason] = (stats.rawReasons[segment.reason] ?? 0) + 1;
       // Line-edge whitespace goes too, so an indented line cannot become a code block (which would show the escapes).
-      block = escapeMarkdownText(text.slice(segment.from, segment.to)).replace(/^[ \t]+|[ \t]+$/gm, "").replace(/^\n+|\n+$/g, "");
+      block = trimRawBlock(escapeMarkdownText(text.slice(segment.from, segment.to)));
     } else {
       let rows = validRows(segment.rows);
       if (!Array.isArray(segment.extra) || segment.extra.length > VISION_TABLE_MAX_EXTRA || !segment.extra.every(isText)) throw new InvalidResult("extra");
@@ -644,7 +690,14 @@ function renderPage(text: string, result: VisionTablePageResult, stats: VisionTa
         rows = covered.rows;
         if (covered.filled) stats.coveredCellsFilled = (stats.coveredCellsFilled ?? 0) + covered.filled;
       }
-      const table = renderTable(rows, stats);
+      // One read table may be several printed side by side: each is rendered as its own table, in reading order.
+      const { tables, repairs } = repairTableStructure(rows);
+      if (repairs.length) {
+        stats.structureRepairs = (stats.structureRepairs ?? 0) + repairs.length;
+        const kinds = stats.structureRepairKinds ??= {};
+        for (const repair of repairs) kinds[repair] = (kinds[repair] ?? 0) + 1;
+      }
+      const table = tables.map((part) => renderTable(part, stats)).filter(Boolean).join("\n\n");
       const extra = segment.extra.map(inertText).filter(Boolean).join("\n\n");
       block = [table, extra].filter(Boolean).join("\n\n");
     }
@@ -833,6 +886,15 @@ export async function readVisionRegionTable(
     padShortRows?: boolean;
     /** Same-page text-layer grid, only consulted for ambiguous continuation geometry. */
     sourceTables?: () => string[];
+    /**
+     * Repair structure the read's own rows corroborate (lib/table-structure-repair.ts): a header span past the width
+     * the body rows agree on is shortened (alignHeaderSpans) and a currency symbol read as its own column is joined
+     * to its amounts (joinSymbolColumns). On by default; off where the read is next compared cell by cell with the
+     * page's own text-layer table and may replace it: such a read is kept or refused exactly as it was read.
+     */
+    structureRepairs?: boolean;
+    /** @deprecated Use `structureRepairs`: `false` turns every structure repair off, not the symbol join alone. */
+    joinSymbolColumns?: boolean;
     /** Called once when no table is kept: the reason and, for a table whose rows were read, its shape (regionTableShape). */
     onRefused?: (refusal: { reason: RegionTableRefusal; shape?: string }) => void;
   } = {},
@@ -857,7 +919,8 @@ export async function readVisionRegionTable(
       head,
       cells: cells.map(({ h, rs, cs, t }) => ({ h, rs, cs, t: cleanCellText(t) })),
     }));
-    const rendered = renderRegionTable(rows, options.padShortRows === true);
+    const structureRepairs = options.structureRepairs !== false && options.joinSymbolColumns !== false;
+    const rendered = renderRegionTable(rows, options.padShortRows === true, structureRepairs);
     if ("refused" in rendered && rendered.refused === "uneven-rows" && options.sourceTables) {
       const align = continuationRepair(rows);
       const sources = align ? options.sourceTables() : [];
@@ -882,6 +945,11 @@ export async function readVisionRegionTable(
       }
     }
     if ("refused" in rendered) return refuse(rendered.refused, regionTableShape(rows));
+    const joined = structureRepairs ? joinSymbolColumns(rendered.rows) : null;
+    const rejoined = joined ? renderSections(joined, false) : null;
+    if (rejoined && !("refused" in rejoined)) {
+      return { rows: rejoined.rows, markup: rejoined.markup, ...(rendered.padded ? { padded: true as const } : {}), repaired: true };
+    }
     return {
       rows: rendered.rows, markup: rendered.markup,
       ...(rendered.padded ? { padded: true as const } : {}), ...(rendered.repaired ? { repaired: true as const } : {}),
@@ -891,6 +959,23 @@ export async function readVisionRegionTable(
     console.error("[vision-tables] invalid region table rows; table refused", formatLogError(error));
     return refuse("invalid-rows");
   }
+}
+
+/**
+ * A region table that is several tables printed side by side (splitSideBySideTables), each as a table of its own, in
+ * reading order; null for one table. A page read renders such a read as its parts, so a caller asking whether the page
+ * already holds a region's table compares part by part: the whole wide table matches none of them well enough.
+ */
+export function regionTableParts(rows: VisionTableRow[]): VisionRegionTable[] | null {
+  const split = splitSideBySideTables(rows);
+  if (!split) return null;
+  const parts: VisionRegionTable[] = [];
+  for (const part of split) {
+    const rendered = renderSections(part, false);
+    if ("refused" in rendered) return null;
+    parts.push({ rows: rendered.rows, markup: rendered.markup });
+  }
+  return parts;
 }
 
 export function recoverNativeRuns(native: string[], reads: VisionRegionTable[], validated: Map<string, VisionTableRow[]>, checkOnly = false): VisionRegionTable[] {
@@ -1041,6 +1126,11 @@ export async function sanitizeVisionPageTables(
   } = {},
 ): Promise<{ texts: string[]; stats: VisionTableStats }> {
   const stats = emptyStats();
+  // Counts only: which structure repairs ran on this document's tables, never what the cells hold.
+  const done = () => {
+    if (stats.structureRepairs) console.log(`[vision-tables] document=${options.documentId ?? "unknown"} ${formatStructureRepairs(stats)}`);
+    return { texts: out, stats };
+  };
   texts = texts.map(neutralizeReservedMarkers);
   const out = [...texts];
   const work = texts.map((text, index) => ({ text, index })).filter(({ text }) => HAS_TABLE_MARKUP.test(text));
@@ -1060,7 +1150,7 @@ export async function sanitizeVisionPageTables(
     const rendered = renderVisionTablePages(pending.map((p) => p.text), readVisionTablesBatch(pending.map((p) => p.text)), stats,
       pending.map((p) => options.textLayers?.[p.index]));
     pending.forEach(({ index }, i) => { out[index] = rendered[i]!; });
-    return { texts: out, stats };
+    return done();
   }
   if (!runner) { fallback(pending, "parser VM unavailable"); return { texts: out, stats }; }
   for (let start = 0; start < pending.length;) {
@@ -1084,5 +1174,5 @@ export async function sanitizeVisionPageTables(
       stats.vmCalls += 1;
     }
   }
-  return { texts: out, stats };
+  return done();
 }

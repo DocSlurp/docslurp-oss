@@ -3,7 +3,7 @@ import { autoScanPageImageReaderProvider, mathPageImageReaderProvider } from "..
 import { pageHoldsAnyTable, tokenF1 } from "../lib/table-region.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { resolveOcrMode } from "../ocr/mode.js";
-import { autoScanReaderAllows, autoScanPageReaderOrgIds, mathPageReaderMode, mathPageReaderOrgIds, ocrPageReaderMode } from "../ocr/page-reader-mode.js";
+import { autoReaderServesCostCappedRuns, autoScanReaderAllows, runCarriesCostCap, autoScanPageReaderOrgIds, mathPageReaderMode, mathPageReaderOrgIds, ocrPageReaderMode } from "../ocr/page-reader-mode.js";
 import { pageReaderReadyNow } from "../ocr/page-reader-warm.js";
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { readEncodingFactsRouting } from "../routing/flags.js";
@@ -22,7 +22,7 @@ export function rasterMathReader(state: WorkflowState, env: NodeJS.ProcessEnv = 
   const ladder = effectiveLadder(pipeline);
   if (!orgId?.trim() || !runId || pipeline.quality !== "auto" || ladder.maxRung !== "ocr" ||
       ladder.aboveFast !== undefined || ladder.aboveOcr !== undefined || pipeline.privacyMode !== "standard" ||
-      !pipeline.visionFallback || pipeline.maxCostCents || state.usageLedger.optionPageClass() !== "ocr" ||
+      !pipeline.visionFallback || (runCarriesCostCap(pipeline) && !autoReaderServesCostCappedRuns(env)) || state.usageLedger.optionPageClass() !== "ocr" ||
       !isPageTranscription(pipeline) || !vmOnlyParsing(env) || resolveOcrMode(env) !== "vm" || !readEncodingFactsRouting(env)) return null;
   if (ocrPageReaderMode(env) !== "all" || mathPageReaderMode(env) === "off") return null;
   for (const scope of [autoScanPageReaderOrgIds(env), mathPageReaderOrgIds(env)]) {

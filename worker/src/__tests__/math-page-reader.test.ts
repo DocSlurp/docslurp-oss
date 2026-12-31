@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BILLABLE_UNIT_METRICS, defaultPipelineFeatures } from "@docslurp/shared";
+import { BILLABLE_UNIT_METRICS, defaultPipelineFeatures, pageCredits } from "@docslurp/shared";
 
 import {
   createExtractorPluginHost, EXTRACTOR_PLUGIN_API_VERSION, PAGE_IMAGE_READ_FAILURES, loadedPluginCapabilities, mathPageImageReaderProvider, registerExtractorPlugin,
@@ -12,15 +12,17 @@ import type { Document } from "../models.js";
 import { DEFAULT_VISION_PAGE_ATTEMPTS, findVisionGuardStop, MemoryVisionAttemptBackend, visionGuardFor, type VisionAttemptBackend } from "../lib/vision-attempt-guard.js";
 import { InMemoryPageReaderOrgBudget } from "../ocr/page-reader-budget.js";
 import { assertMathPageReaderConfiguration, mathPageReaderMode, mathPageReaderOrgIds } from "../ocr/page-reader-mode.js";
+import { assertOcrConfiguration } from "../ocr/mode.js";
+import { costCapCentsInFlight } from "../pipeline/checkpoints.js";
 import { pageReaderReadyNow, pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { encodingReadPageCap, ENCODING_MATH_READ_SIGNAL, ENCODING_TABLE_READ_SIGNAL } from "../stages/classify-route.js";
-import { buildAdaptiveRoutingDecisionSurface, OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL } from "../stages/classify-route.js";
+import { buildAdaptiveRoutingDecisionSurface, OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL, SCAN_EQUATION_LAYOUT_SIGNAL } from "../stages/classify-route.js";
 import { encodingRouteFromFlags } from "../lib/doppler-encoding-facts.js";
 import { VISION_ROUTING_VERSION_SLOT } from "../lib/vision-routing-v2.js";
 import { rasterMathReader, recoveredFormulas } from "../stages/ocr-raster-math.js";
 import { isMathEncodingRead, mathPageReaderDecision } from "../stages/math-page-reader.js";
-import { VisionExtractStage, legacyPageHints, type LegacyPageHints } from "../stages/vision-extract.js";
+import { VisionExtractStage, autoMathDetection, legacyPageHints, type LegacyPageHints } from "../stages/vision-extract.js";
 import { pngHeader } from "../test/fake-ocr.js";
 import type { Config } from "../config.js";
 import type { CommandRunner } from "../tools/runner.js";
@@ -744,7 +746,31 @@ describe("raster math on the OCR rung", () => {
   it("respects the OCR pin, both org scopes, warm state, ladder, privacy and cost limits", () => {
     const { state, provider } = setup();
     expect(rasterMathReader(state)).toBe(provider);
-    for (const override of [{ privacyMode: "local-only" }, { privacyMode: undefined }, { maxCostCents: 2 },
+    // A cost cap no longer refuses the reader (its reads bill the flat page charge the cap already bounds); the
+    // rollback switch restores the refusal. A malformed value stops the worker at startup (assertOcrConfiguration); read
+    // mid-run it never throws and answers off, so the capped run keeps the recogniser and no document fails on it.
+    const capped = runState(pdf(), {}, { ...pipeline, maxCostCents: 2 });
+    capped.usageLedger.optionPageClass = () => "ocr";
+    expect(rasterMathReader(capped)).toBe(provider);
+    expect(rasterMathReader(capped, { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" })).toBeNull();
+    expect(rasterMathReader(state, { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" })).toBe(provider);
+    for (const bad of ["maybe", "false"]) {
+      const env = { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: bad };
+      expect(() => assertOcrConfiguration({ DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: bad }), bad).toThrow(/DOCSLURP_AUTO_READER_COST_CAPPED_RUNS must be on or off/);
+      expect(rasterMathReader(capped, env), bad).toBeNull();
+      expect(rasterMathReader(state, env), bad).toBe(provider);
+    }
+    // One cap test for both gates (page-reader-mode.ts runCarriesCostCap): a cap the worker cannot read is still a cap,
+    // so the switch refuses it; only unset and 0 are no cap.
+    const off = { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" };
+    for (const [maxCostCents, reads] of [[Number.NaN, false], ["2", false], [-2, false], [0, true], [null, true]] as const) {
+      const odd = runState(pdf(), {}, { ...pipeline, maxCostCents });
+      odd.usageLedger.optionPageClass = () => "ocr";
+      expect(rasterMathReader(odd, off), String(maxCostCents)).toBe(reads ? provider : null);
+      // With the switch on the reader is selected, and the clamp decides what it may be sent.
+      expect(rasterMathReader(odd), String(maxCostCents)).toBe(provider);
+    }
+    for (const override of [{ privacyMode: "local-only" }, { privacyMode: undefined },
       { ladder: { maxRung: "fast" } }, { ladder: { maxRung: "intelligent" } },
       { ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0.2 } } }]) {
       const other = runState(pdf(), {}, { ...pipeline, ...override });
@@ -797,7 +823,32 @@ describe("raster math on the OCR rung", () => {
     expect(surface(["text-math"], "queued", native + " $x^2$").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     expect(surface(["text-math", "actualtext-tex"], "queued", native + " $x^2$").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     expect(surface(["text-math", "actualtext-tex"], "queued", native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    const unmarked = native + " ∑ a = b, ∫ f = g, √x = y";
+    expect(surface([], "queued", unmarked).pages[0]?.signals).toContain(OCR_EQUATION_SIGNAL);
+    expect(surface([], true, unmarked).pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    for (const keep of [unmarked + " $x^2$", unmarked + "<table>", native + " a = b, x = y, z = 1"]) {
+      expect(surface([], "queued", keep).pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    }
     expect(surface([], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    // A scanned page whose recogniser transcript lost its operators: the line layout alone nominates it.
+    const scanned = (text: string, ocrRasterMath: boolean | "queued" = "queued") => buildAdaptiveRoutingDecisionSurface({
+      documentId: "doc-1", filename: "MVIDIA-handbook-scan.pdf", text, pageCount: 1, routingV2: true,
+      evidence: { source: "canonical-document", artifactUri: "s3://bucket/test" },
+      pageLayout: new Map([[1, { words: 0, tables: [], images: [], grids: [], tableCoverage: 0, largestImageCoverage: 1 }]]),
+      encodingRouting: false, ocrRasterMath, tableRescue: false,
+    }).pages[0]!.signals;
+    const lostOperators = ["MVIDIA HANDBOOK 114", "Thermal budget of a leather jacket", "(12.) x d x Let x3 = z2", "a3 - x3",
+      "x = z dx = 2 dz, a = z,", "x dx 2 dz 2 sin 1 z", "a3 - x3 二 3 a3 z2", "tan θ 二", "1 - sin2 θ"].join("\n");
+    expect(scanned(lostOperators)).toEqual(expect.arrayContaining([OCR_EQUATION_SIGNAL, SCAN_EQUATION_LAYOUT_SIGNAL]));
+    expect(scanned(lostOperators, true)).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(scanned(lostOperators + "\n<table><tr><td>1</td></tr></table>")).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(scanned(lostOperators + "\n$x^2$")).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(scanned(["MVIDIA PURCHASE ORDER", "Qty 12,000", "Unit price $1,250.00", "Total $15,000,000.00", "Terms: Net 30",
+      "Leather jackets 400", "Dock 4"].join("\n"))).not.toContain(OCR_EQUATION_SIGNAL);
+    expect(autoMathDetection([
+      { pageNumber: 1, signals: [RASTER_MATH_SIGNAL] }, { pageNumber: 2, signals: [OCR_EQUATION_SIGNAL, SCAN_EQUATION_LAYOUT_SIGNAL] },
+      { pageNumber: 3, signals: [OCR_EQUATION_SIGNAL] }, { pageNumber: 4, signals: ["dense-prose"] }, { pageNumber: 9, signals: [RASTER_MATH_SIGNAL] },
+    ], 4, new Set([1, 2]), false)).toEqual({ detected: 3, strips: 1, equations: 2, scanLayout: 1, dispatched: 2, reader: "ineligible" });
     const routing = surface(["text-math"], true, dense);
     expect(routing.pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
     const { state, doc, provider } = setup();
@@ -819,6 +870,50 @@ describe("raster math on the OCR rung", () => {
     expect(await stage.readRasterMath(state, doc, [1], skips)).toEqual([]);
     expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "failed", fallbackText: true });
     expect(provider.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("clamps a cost-capped run before admission and counts the unfunded pages apart from failures", async () => {
+    const { doc, provider } = setup();
+    doc.pageCount = 40;
+    const charge = pageCredits("ocr", 1);
+    const texts = new Map([1, 2, 3].map((page) => [page, native]));
+    const lastReport = () => vi.mocked(console.log).mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[auto-math] read")).at(-1)!;
+    const run = async (run: Record<string, unknown>, maxCostCents: unknown) => {
+      const state = runState(doc, run, { ...pipeline, maxCostCents });
+      state.usageLedger.optionPageClass = () => "ocr";
+      state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+      const stage = harness().stage as any;
+      vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(texts);
+      const admit = vi.spyOn(stage, "admitMathReaderPages");
+      const skips = new Map();
+      const outputs = await stage.readRasterMath(state, doc, [1, 2, 3], skips);
+      return { state, outputs, skips, admit };
+    };
+    // Room for one page: one is admitted against the document's distinct-page allowance and sent; two are cost-capped.
+    const tight = await run({}, charge * 1.5);
+    expect(tight.admit.mock.calls[0]![2]).toEqual([1]);
+    expect(provider.read).toHaveBeenCalledTimes(1);
+    expect(provider.read.mock.calls[0]![0].pages).toHaveLength(1);
+    expect(tight.outputs.map((output: { pageNumber: number }) => output.pageNumber)).toEqual([1]);
+    expect(lastReport()).toMatch(/dispatched=3 admitted=1 accepted=1 rejected=0 failed=0 costCapped=2 /);
+    // The unfunded pages keep their text (the recogniser's read), and nothing stays held against the cap.
+    expect([...tight.skips.keys()]).toEqual([2, 3]);
+    expect(costCapCentsInFlight(tight.state.usageLedger)).toBe(0);
+    expect(tight.state.usageLedger.pendingBillableCents).toBeLessThanOrEqual(charge * 1.5);
+    // Nothing left, or a cap that cannot be read: no admission, no render, no read, and no page counted as failed.
+    for (const [spentCents, cap] of [[charge * 2, charge * 2], [0, Number.NaN], [Number.NaN, 5], ["unknown", 5], [0, -5]] as const) {
+      provider.read.mockClear();
+      const none = await run({ spentCents }, cap);
+      expect(none.admit, `${spentCents}/${cap}`).not.toHaveBeenCalled();
+      expect(provider.read, `${spentCents}/${cap}`).not.toHaveBeenCalled();
+      expect(none.outputs).toEqual([]);
+      expect(lastReport(), `${spentCents}/${cap}`).toMatch(/admitted=0 accepted=0 rejected=0 failed=0 costCapped=3 formulas=0 stop=cost-cap$/);
+    }
+    // An uncapped run is untouched.
+    provider.read.mockClear();
+    const open = await run({}, null);
+    expect(open.admit.mock.calls[0]![2]).toEqual([1, 2, 3]);
+    expect(lastReport()).toMatch(/admitted=3 accepted=3 rejected=0 failed=0 costCapped=0 /);
   });
 
   it("reserves the existing encoding cap for strong evidence before filling remaining slots", async () => {

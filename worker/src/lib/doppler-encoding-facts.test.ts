@@ -432,6 +432,21 @@ describe("evidence routing by encodings (DOCSLURP_ENCODING_FACTS_ROUTING)", () =
     expect(encodingReadDecision(declined, route([], [])).authorized).toBe(false);
   });
 
+  it("requires independent evidence of broken words before rereading prose", () => {
+    const no = { authorized: false, confidence: 0.4, signals: [] };
+    const base = "MVIDIA shipping instructions for long distance freight. ".repeat(10);
+    const digits = "con9rm quali9ed instal8ed ";
+    const splits = "opera ng connec ons addi onal";
+    const damaged = base + digits + splits;
+    expect(encodingReadDecision(no, route([], []), damaged).signals).toContain("ocr-authorized:encoding-damaged-prose");
+    for (const text of [base + digits, base + splits, base + digits + "turn on power on system on",
+      base + digits + "opera ng ".repeat(5), "<table>" + damaged, damaged.repeat(1000)]) {
+      expect(encodingReadDecision(no, route([], []), text)).toBe(no);
+    }
+    expect(encodingReadDecision(no, route([], ["booktabs"]), damaged)).toBe(no);
+    expect(encodingReadDecision(no, null, damaged)).toBe(no);
+  });
+
   it("rescues dense flattened formulas only on an aligned text-math page without a source", () => {
     const text = prose + "\n" + "∀ x ∈ A, f(x) = √x − α ≤ β. ".repeat(4);
     const noRead = { authorized: false, confidence: 0.4, signals: [] };

@@ -17,6 +17,7 @@ import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
 import { DOPPLER_FURNITURE_SLOT, DOPPLER_PAGE_FACTS_SLOT, dopplerFolderKey } from "../extractors/doppler-figures.js";
 import { dopplerFurnitureByteBudget, dopplerFurnitureJsonl, parseDopplerFurniture } from "../lib/doppler-furniture.js";
 import { dopplerPageFactsByteBudget, parseDopplerPageFacts, type DopplerPageFactsDocument } from "../lib/doppler-page-facts.js";
+import { legibleRenderEnabled, legibleRenderPlan, selectLegibleTargets } from "../lib/legible-render.js";
 import { furnitureKey, MAX_FURNITURE_CONTEXT_LINES_PER_PAGE } from "../lib/page-furniture-context.js";
 import { vmOnlyParsing } from "../lib/vm-only-parsing.js";
 import { furnitureBudgetByPage, furnitureBudgetTotal, mergeSplitFurniture, pageFurnitureSplitEnabled, splitPageFurniture } from "../lib/page-furniture-split.js";
@@ -106,8 +107,9 @@ import {
 } from "../lib/canonical-reconciliation.js";
 import { loadActiveRoutePlan } from "../routing/active-plan.js";
 import { queuedMathReader, rasterMathReader, recoveredFormulas } from "./ocr-raster-math.js";
+import { latexMathSpans } from "../lib/scan-equation-layout.js";
 import { autoScanReaderAllows, OCR_PAGE_READER_METRIC } from "../ocr/page-reader-mode.js";
-import { OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
+import { OCR_EQUATION_SIGNAL, RASTER_MATH_SIGNAL, SCAN_EQUATION_LAYOUT_SIGNAL, DRAWN_CONTENT_SIGNAL, FRAGMENTARY_OCR_LAYER_SIGNAL, encodingReadPageCap, readBudgetOf, selectLegacyVisionPages, stricterReadBudget } from "./classify-route.js";
 import { inkCheckVerdict, readPngFileFacts } from "../lib/page-image-evidence.js";
 import {
   defaultVisionRequestWeightCents,
@@ -158,9 +160,9 @@ import { chartExportFreeVmCap } from "../db/chart-export-free-vm-cap.js";
 import { deterministicSourceKind } from "../chart-export/vm-extractor.js";
 import chartSharp from "../tools/isolated-image.js";
 import type { DocumentStageResult } from "../pipeline/checkpoints.js";
-import { recoverNativeRuns, applyNativeLabels, escapeMarkdownText, isStandaloneVisionTable, normalizedNativeTables, readVisionRegionTable, readVisionTableShape, sanitizeVisionPageTables, preserveTableRegionIdentifiers, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
+import { recoverNativeRuns, applyNativeLabels, escapeMarkdownText, isStandaloneVisionTable, normalizedNativeTables, readVisionRegionTable, readVisionTableShape, regionTableParts, sanitizeVisionPageTables, preserveTableRegionIdentifiers, type VisionRegionTable } from "../pipeline/vision-tables-vm.js";
 import { autoScanPageImageReaderProvider, imageDownscaleProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
-import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
+import { ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents, PAGE_READER_STOP_REASONS, pageReaderCostCapPagesRemaining, pageReaderImageBounds, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider, type PageImageInput } from "../ocr/page-reader.js";
 import { VISION_PAGE_READER_METRIC, VISION_READER_WARMING_HOSTED_CHUNK, VISION_READER_WARMING_LANES, visionPageReaderFor } from "./vision-page-reader.js";
 import { MATH_PAGE_READER_METRIC, isMathEncodingRead, mathPageReaderFor, mathPageReaderWarmOnly } from "./math-page-reader.js";
 import {
@@ -468,6 +470,8 @@ const TASK_READ_BUDGETS = new Map<string, Promise<Map<number, "encoding-read" | 
 const recordedVisionErrors = new WeakSet<object>();
 
 const NO_HINTS: LegacyPageHints = { inkCheckPages: new Set(), fallbackTextPages: new Set() };
+/** Documents whose legibility plan one process remembers (each plan is at most a few thousand numbers). */
+const LEGIBLE_PLAN_MEMO_MAX = 64;
 
 /** Fits an uploaded image for its compact table read inside the read (after admission); the caller removes the file. */
 type BoundImage = (gate: import("../lib/vision-attempt-guard.js").VisionCallGate) => Promise<{ imagePath: string; mimeType: string; release: () => Promise<void> }>;
@@ -1568,12 +1572,19 @@ export class VisionExtractStage implements Stage {
         // image's alternative is its rows flattened into lines.
         const rebuilt = await readVisionRegionTable(table, this.runner, signal, {
           padShortRows: region.source !== "text" || !pageHoldsAnyTable(existing),
-          ...(region.source === "text" ? { sourceTables: () => htmlTables(existing) } : {}),
+          ...(region.source === "text" ? { sourceTables: () => htmlTables(existing), structureRepairs: false } : {}),
           // Content-free: the reason and the table's row shape (cell kinds and spans, never its text).
           onRefused: ({ reason, shape }) => console.log(`[table-region] document=${document.id} page=${pageNumber} ` +
             `source=${region.source ?? "none"} refused=${reason}${shape ? ` shape=${shape.slice(0, 1500)}` : ""}`),
         });
         if (!rebuilt) continue;
+        // Two tables read side by side as one wide table: the page's own read may already hold them as separate tables.
+        const parts = region.source !== "text" ? regionTableParts(rebuilt.rows) : null;
+        if (parts?.every((part) => pageHoldsTable(existing, part.markup))) {
+          console.log(`[table-region] document=${document.id} page=${pageNumber} kept=existing-table`);
+          held += 1;
+          continue;
+        }
         if (rebuilt.repaired) console.log(`[table-region] document=${document.id} page=${pageNumber} source=${region.source ?? "none"} repaired=geometry`);
         rebuiltTables.push(rebuilt);
       }
@@ -1721,6 +1732,42 @@ export class VisionExtractStage implements Stage {
       console.log(`[table-region] document=${document.id} page=${pageNumber} second-read kept=${output.text.trim() ? "table" : "none"}`);
     }
     return output.text.trim() ? { ...output, mixedRasterRegion: region, regionTableRebuilt: true, atomicTableRun, tableDescription } : outcome;
+  }
+
+  /** Legibility plans (lib/legible-render.ts) by the stored page facts they were computed from; a few entries per document. */
+  private readonly legiblePlans = new Map<string, Promise<Map<number, number> | null>>();
+
+  /**
+   * The pages of `pages` whose text needs a larger render than the default to be legible, with the long edge to render each
+   * at (lib/legible-render.ts). The plan covers the whole document and is computed once per process from its stored page
+   * facts: a page task that renders one page does not read the facts again. The facts' key names the run and the document,
+   * so a plan is never shared across organizations. No facts, or facts that cannot be read: every page keeps its default.
+   */
+  private async legibleRenderTargetsFor(
+    state: WorkflowState,
+    document: import("../models.js").Document,
+    pages: readonly number[],
+    maxLongEdgePx: number | undefined,
+  ): Promise<Map<number, number> | undefined> {
+    if (!legibleRenderEnabled() || pages.length === 0) return undefined;
+    const uri = state.artifactLedger.readDocument(document.id, DOPPLER_PAGE_FACTS_SLOT);
+    if (!uri) return undefined;
+    const memoKey = `${state.run.id}\0${document.id}\0${uri}\0${maxLongEdgePx ?? ""}`;
+    let plan = this.legiblePlans.get(memoKey);
+    if (!plan) {
+      plan = this.loadDopplerPageFacts(state, document).then((facts) => facts ? legibleRenderPlan(facts, { ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}) }) : null);
+      this.legiblePlans.set(memoKey, plan);
+      while (this.legiblePlans.size > LEGIBLE_PLAN_MEMO_MAX) this.legiblePlans.delete(this.legiblePlans.keys().next().value!);
+      // Unreadable facts are not remembered: the next call tries again.
+      const forget = () => { if (this.legiblePlans.get(memoKey) === plan) this.legiblePlans.delete(memoKey); };
+      void plan.then((value) => { if (value === null) forget(); }, forget);
+    }
+    const targets = selectLegibleTargets(await plan ?? new Map(), pages);
+    if (targets) {
+      console.log(`[vision-extract] document=${document.id} legible-render pages=${targets.size} ` +
+        `edges=${[...targets].slice(0, 8).map(([page, edge]) => `${page}:${edge}`).join(",")}${targets.size > 8 ? ",..." : ""}`);
+    }
+    return targets;
   }
 
   /** Validated Doppler page facts persisted by extract-markdown, strictly scoped to this document's Doppler folder. */
@@ -2069,6 +2116,18 @@ export class VisionExtractStage implements Stage {
         needed = true;
       }
     }
+    // Detection and dispatch are counted apart (and whether a reader was eligible at all), so a run shows where
+    // equations were lost: never detected, detected but not sent, or sent and not kept (readRasterMath counts those).
+    const autoMath = routingV2 && routing && pdf && effectiveLadder(state.run.pipeline).maxRung === "ocr"
+      ? autoMathDetection(routing.pages, pageCount, rasterMath, Boolean(rasterMathReader(state)))
+      : null;
+    if (autoMath && autoMath.detected > 0) {
+      recordPageEscalation("ocr-raster-math", "detected", autoMath.detected);
+      recordPageEscalation("ocr-raster-math", "dispatched", autoMath.dispatched);
+      console.log(`[auto-math] detect run=${state.run.id} document=${document.id} pages=${pageCount} detected=${autoMath.detected} ` +
+        `strips=${autoMath.strips} equations=${autoMath.equations} scanLayout=${autoMath.scanLayout} ` +
+        `dispatched=${autoMath.dispatched} notDispatched=${autoMath.detected - autoMath.dispatched} reader=${autoMath.reader}`);
+    }
     if (needed && regions.size) selectedPages.push(...[...regions.keys()].filter((page) => !selectedPages.includes(page)));
 
     if (!needed) {
@@ -2095,6 +2154,7 @@ export class VisionExtractStage implements Stage {
         ...(tablePageReads.length ? { tablePageReads: countSelected(tablePageReads, selectedPages) } : {}),
         ...(ocrLayerPageReads.length ? { ocrLayerPageReads: countSelected(ocrLayerPageReads, selectedPages) } : {}),
         ...(mathPageReads.length ? { mathPageReads: countSelected(mathPageReads, selectedPages) } : {}),
+        ...(autoMath && autoMath.detected > 0 ? { autoMath } : {}),
       },
     });
 
@@ -2947,6 +3007,11 @@ export class VisionExtractStage implements Stage {
     // downscale provider's VM: the worker never decodes it (lib/raster-fit.ts).
     const rasterUpload = !sniffedPdf(document);
     const maxLongEdgePx = rasterUpload ? rasterUploadLongEdge(visionRenderLongEdge(vision)) : visionRenderLongEdge(vision);
+    // Dense fine print and small-format scans are rendered larger so the reader can resolve their text (lib/legible-render.ts).
+    // Only page transcription: a caption read sizes its own image, and an ink-checked page keeps the render its blank check
+    // was calibrated on.
+    const targetLongEdgeByPage = rasterUpload || variant ? undefined
+      : await this.legibleRenderTargetsFor(state, document, missing.filter((page) => !hints.inkCheckPages.has(page)), maxLongEdgePx);
     // A run whose vision requests are already refused (cached state: the run's sticky stop) buys no eager
     // fit: the upload is stored as it is, and the send refuses it before any fit (tools/vision-runtime.ts).
     const fitAllowed = rasterUpload && !visionGuardFor(state).knownDenial();
@@ -2964,6 +3029,7 @@ export class VisionExtractStage implements Stage {
         runId: state.run.id,
         pageNumbers: missing,
         ...(maxLongEdgePx !== undefined ? { maxLongEdgePx } : {}),
+        ...(targetLongEdgeByPage ? { targetLongEdgeByPage } : {}),
         ...(fitAllowed ? { rasterFit: { recordUsage: (event: UsageEvent) => state.usageLedger.enqueue({
           ...event, metadata: { ...event.metadata, documentId: document.id, stage: this.name, operation: "image-downscale", pageNumber: 1 } }) } } : {}),
         signal,
@@ -3233,30 +3299,59 @@ export class VisionExtractStage implements Stage {
   ): Promise<VisionPageOutput[]> {
     // A reader can become unavailable between selection and dispatch. Every selected page has an outcome.
     for (const pageNumber of pages) skips.set(pageNumber, { pageNumber, outcome: "failed", fallbackText: true });
+    // Dispatch, admission, acceptance and the formulas kept are logged apart, whatever way the read ends.
+    const counts = { admitted: 0, accepted: 0, rejected: 0, formulas: 0, costCapped: 0, stop: "" };
+    const report = () => {
+      const failed = Math.max(0, counts.admitted - counts.accepted - counts.rejected);
+      recordPageEscalation("ocr-raster-math", "accepted", counts.accepted);
+      recordPageEscalation("ocr-raster-math", "rejected", counts.rejected);
+      recordPageEscalation("ocr-raster-math", "failed", failed);
+      recordPageEscalation("ocr-raster-math", "cost-cap", counts.costCapped);
+      recordPageEscalation("ocr-raster-math", "not-admitted", pages.length - counts.admitted - counts.costCapped);
+      console.log(`[auto-math] read run=${state.run.id} document=${document.id} dispatched=${pages.length} admitted=${counts.admitted} ` +
+        `accepted=${counts.accepted} rejected=${counts.rejected} failed=${failed} costCapped=${counts.costCapped} formulas=${counts.formulas}` +
+        (counts.stop ? ` stop=${counts.stop}` : ""));
+    };
     const provider = rasterMathReader(state);
-    if (!provider || document.mimeType !== "application/pdf") return [];
+    if (!provider || document.mimeType !== "application/pdf") { counts.stop = "no-reader"; report(); return []; }
     const native = await this.canonicalPageTexts(state, document);
-    if (!native) return [];
+    if (!native) { counts.stop = "no-page-text"; report(); return []; }
     const gates = new Map<number, VisionCallGate>();
     try {
-      const admitted = await this.admitMathReaderPages(state, document, pages.filter(n => native.get(n)?.trim()), gates);
-      if (!admitted.length) return [];
+      // A cost-capped run admits only the pages its remaining spend pays for, so a page the reader's cost cap clamp would
+      // not send takes none of the document's durable distinct-page allowance and is counted apart from a failed read.
+      const candidates = pages.filter(n => native.get(n)?.trim());
+      const funded = pageReaderCostCapPagesRemaining(state, OCR_PAGE_READER_METRIC);
+      if (candidates.length > funded) {
+        counts.costCapped = candidates.length - funded;
+        candidates.length = funded;
+      }
+      if (!candidates.length && counts.costCapped) { counts.stop = "cost-cap"; return []; }
+      const admitted = await this.admitMathReaderPages(state, document, candidates, gates);
+      counts.admitted = admitted.length;
+      if (!admitted.length) { counts.stop = "not-admitted"; return []; }
       const formulas = new Map<number, { text: string; agreement: number; hasTable: boolean }>();
       const read = await this.readPagesWithPageReader(state, document, provider, admitted, signal, undefined, {
         metric: OCR_PAGE_READER_METRIC, logTag: "[ocr] raster-math", route: "math", requireReady: !queuedMathReader(),
         acceptsText: (text, page) => {
           const math = recoveredFormulas(native.get(page.pageNumber), text);
           if (math) formulas.set(page.pageNumber, math);
-          else skips.set(page.pageNumber, { pageNumber: page.pageNumber, outcome: "rejected", fallbackText: true });
+          else {
+            counts.rejected += 1;
+            skips.set(page.pageNumber, { pageNumber: page.pageNumber, outcome: "rejected", fallbackText: true });
+          }
           return Boolean(math);
         },
       });
       for (const output of read.outputs) skips.delete(output.pageNumber);
       return read.outputs.map((output) => {
         const math = formulas.get(output.pageNumber)!;
+        counts.accepted += 1;
+        counts.formulas += latexMathSpans(math.text);
         return { ...output, rasterMathAgreement: math.agreement, text: math.text };
       });
     } finally {
+      report();
       // No hosted retry. Even a discarded transcription counts toward the durable distinct-page limit.
       for (const gate of gates.values()) await gate.finish();
     }
@@ -4930,6 +5025,29 @@ export function shouldFailOpenVisionError(error: unknown): boolean {
     "incorrect_api_key",
     "billing",
   ].some((needle) => message.includes(needle));
+}
+
+/**
+ * Equation evidence on an OCR-rung document, counted for the run's log and stats: pages carrying each signal (a page
+ * counts once in `detected`), how many of them the queued equation read took, and whether a reader was eligible.
+ */
+export function autoMathDetection(
+  pages: ReadonlyArray<{ pageNumber: number; signals: readonly string[] }>, pageCount: number,
+  dispatched: ReadonlySet<number>, readerEligible: boolean,
+): { detected: number; strips: number; equations: number; scanLayout: number; dispatched: number; reader: "eligible" | "ineligible" } {
+  const counts = { detected: 0, strips: 0, equations: 0, scanLayout: 0, dispatched: 0, reader: readerEligible ? "eligible" as const : "ineligible" as const };
+  for (const page of pages) {
+    if (page.pageNumber > pageCount) continue;
+    const strip = page.signals.includes(RASTER_MATH_SIGNAL);
+    const equation = page.signals.includes(OCR_EQUATION_SIGNAL);
+    if (!strip && !equation) continue;
+    counts.detected += 1;
+    if (strip) counts.strips += 1;
+    if (equation) counts.equations += 1;
+    if (page.signals.includes(SCAN_EQUATION_LAYOUT_SIGNAL)) counts.scanLayout += 1;
+    if (dispatched.has(page.pageNumber)) counts.dispatched += 1;
+  }
+  return counts;
 }
 
 function isSequentialCappedVision(state: WorkflowState): boolean {
