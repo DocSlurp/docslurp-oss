@@ -8,7 +8,7 @@ export function artifactUri(bucket: string, key: string): string {
 }
 
 export function parseArtifactUri(uri: string): ParsedArtifactUri | null {
-  const match = uri.match(/^s3:\/\/([^/]+)\/(.+)$/);
+  const match = uri.trim().match(/^s3:\/\/([^/]+)\/(.+)$/i);
   if (!match) {
     return null;
   }
@@ -30,7 +30,7 @@ export function keyFromArtifactUri(uriOrKey: string, bucket: string): string | n
     return parsed.bucket === bucket ? parsed.key : null;
   }
 
-  if (value.startsWith("s3://")) {
+  if (/^s3:\/\//i.test(value)) {
     return null;
   }
 

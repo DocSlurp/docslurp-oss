@@ -5,11 +5,31 @@ import { assertParseSourceRecord, PARSE_SOURCE_SCAN_VERSION, resolveDocumentSour
 import type { WorkflowState } from "../pipeline/pipeline.js";
 import { beginGeoAttempt } from "./geo-final-source.js";
 
+import type { RunBriefPiiProof } from "./run-brief-ledger.js";
+
 /**
  * One document of a run, as its tenant scope: every document-row read or write names the run's organization and the run the
  * document belongs to, so a wrong (or null) organization or run matches no row.
  */
-export type DocumentRowScope = { orgId: string | null; runId: string; documentId: string };
+export type DocumentRowScope = {
+  orgId: string | null;
+  runId: string;
+  documentId: string;
+  /** Execution generation fencing optional run-brief candidate writes and page mutations. */
+  expectedExecutionGeneration?: string | null;
+  /** Active stage name & attempt token fencing page mutations against Temporal takeover. */
+  stageName?: string;
+  attemptToken?: string | null;
+  /** Expected documents.materialization_generation when fencing against source revocation. */
+  expectedMaterializationGeneration?: number;
+  /** Cleared PII proof for recording bounded run-brief candidates alongside page commits. */
+  briefCandidate?: {
+    policyFingerprint: string;
+    piiProof: RunBriefPiiProof;
+    materializationGeneration?: number;
+    excludePageNumbers?: ReadonlySet<number>;
+  };
+};
 
 /** The document records port stages write through (pipeline CheckpointStore.records). */
 export type DocumentRecords = Pick<PostgresDocumentRecords, keyof PostgresDocumentRecords>;
@@ -129,6 +149,18 @@ export class PostgresDocumentRecords {
       returning id
     `;
     return rows.length > 0;
+  }
+
+  /** Returns the current `documents.materialization_generation` within the document's tenant scope, or null if absent. */
+  async documentMaterializationGeneration(scope: DocumentRowScope): Promise<number | null> {
+    if (!scope.orgId) return null;
+    const [row] = await this.sql<{ materialization_generation: number | null }[]>`
+      select materialization_generation
+      from documents
+      where id = ${scope.documentId} and run_id = ${scope.runId} and org_id = ${scope.orgId}
+      limit 1
+    `;
+    return row ? Number(row.materialization_generation ?? 0) : null;
   }
 }
 

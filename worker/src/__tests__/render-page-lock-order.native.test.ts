@@ -60,7 +60,7 @@ describe.skipIf(!url)("page render lock order", () => {
       values (${run}, ${org}, 'lock-u1', ${project}, 'bulk-upload', 'completed', 'completed', '{}', '{}', 1)`;
     await pg`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
       values (${doc}, ${org}, 'lock-u1', ${project}, ${run}, 'a.pdf', 'application/pdf', 'k/render', 'completed', 1)`;
-    mocks.render.mockResolvedValue([{ artifactUri: "s3://b/renderlock/page-1.webp", cacheHit: false }]);
+    mocks.render.mockResolvedValue([{ artifactUri: "s3://b/lock-u1/renderlock-run/page-1.webp", cacheHit: false }]);
   });
 
   it("a render racing a transaction that holds the run row, then takes the document, never deadlocks (R16 MED-1)", async () => {
@@ -83,8 +83,8 @@ describe.skipIf(!url)("page render lock order", () => {
       checkpoint.release();
     }
     const [row] = await pg<{ artifacts: Record<string, string> }[]>`select artifacts from project_runs where id = ${run}`;
-    expect(Object.values(row!.artifacts)).toContain("s3://b/renderlock/page-1.webp");
+    expect(Object.values(row!.artifacts)).toContain("s3://b/lock-u1/renderlock-run/page-1.webp");
     expect(await pg`select uri, active from document_artifact_refs where document_id = ${doc} order by slot`)
-      .toEqual([{ uri: "s3://b/renderlock/page-1.webp", active: true }, { uri: "s3://b/renderlock/page-1.webp", active: true }]);
+      .toEqual([{ uri: "s3://b/lock-u1/renderlock-run/page-1.webp", active: true }, { uri: "s3://b/lock-u1/renderlock-run/page-1.webp", active: true }]);
   }, 30_000);
 });

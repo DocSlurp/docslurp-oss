@@ -202,8 +202,27 @@ export async function watchSummaryTreeArtifact(sql: Client, args: { scope: Summa
       values (${SUMMARY_TREE_CLEANUP_KIND}, ${args.scope.orgId}, ${`${args.scope.orgId}|${args.scope.projectId}|${args.documentId}|artifact-watch`},
         ${JSON.stringify({ projectId: args.scope.projectId, documentId: args.documentId, artifactWatch: true, artifactRoots: [args.artifactRoot] })}::text::jsonb,
         'summary_tree_artifact_watch', now() + interval '1 day')
-      on conflict (kind, target) do update set payload = storage_cleanup_queue.payload || jsonb_build_object('artifactRoots',
-        (select jsonb_agg(distinct root) from jsonb_array_elements(coalesce(storage_cleanup_queue.payload->'artifactRoots', '[]'::jsonb) || excluded.payload->'artifactRoots') root))`;
+      on conflict (kind, target) do update set
+        payload = storage_cleanup_queue.payload || jsonb_build_object('artifactRoots',
+          (select jsonb_agg(distinct root) from jsonb_array_elements(
+            (case when jsonb_typeof(storage_cleanup_queue.payload->'artifactRoots') = 'array'
+              then storage_cleanup_queue.payload->'artifactRoots' else '[]'::jsonb end)
+            || (excluded.payload->'artifactRoots')) root)),
+        not_before = case
+          when storage_cleanup_queue.not_before = 'infinity'::timestamptz
+            then now() + interval '1 day'
+          else storage_cleanup_queue.not_before
+        end,
+        attempts = case
+          when storage_cleanup_queue.not_before = 'infinity'::timestamptz
+            then 0
+          else storage_cleanup_queue.attempts
+        end,
+        last_error = case
+          when storage_cleanup_queue.not_before = 'infinity'::timestamptz
+            then null
+          else storage_cleanup_queue.last_error
+        end`;
   };
   if (args.execution) await withSummaryTreeDocumentLock(sql, args.scope, args.documentId, args.owner, watch, args.execution);
   else await watch(sql);
@@ -332,11 +351,21 @@ export async function enqueueSummaryTreeCleanup(sql: Client, args: {
       payload = jsonb_build_object(
         'projectId', excluded.payload -> 'projectId',
         'documentId', excluded.payload -> 'documentId',
-        -- The latest request decides: a removal asked for again covers every build up to now.
-        'generation', excluded.payload -> 'generation',
         'spaces', coalesce(storage_cleanup_queue.payload -> 'spaces', '[]'::jsonb) || coalesce(excluded.payload -> 'spaces', '[]'::jsonb),
         'artifactRoots', coalesce(storage_cleanup_queue.payload -> 'artifactRoots', '[]'::jsonb) || coalesce(excluded.payload -> 'artifactRoots', '[]'::jsonb)
-      ),
+      ) || case
+        -- Preserve unconditional erasure on legacy 0169 generation-less rows; otherwise advance monotonically.
+        when storage_cleanup_queue.payload ? 'generation' then jsonb_build_object(
+          'generation',
+          case
+            when jsonb_typeof(storage_cleanup_queue.payload -> 'generation') = 'number'
+              and (storage_cleanup_queue.payload ->> 'generation') ~ '^[0-9]{1,18}$'
+              then to_jsonb(greatest((storage_cleanup_queue.payload ->> 'generation')::bigint, (excluded.payload ->> 'generation')::bigint))
+            else excluded.payload -> 'generation'
+          end
+        )
+        else '{}'::jsonb
+      end,
       reason = excluded.reason, not_before = now(), attempts = 0, last_error = null
   `;
 }

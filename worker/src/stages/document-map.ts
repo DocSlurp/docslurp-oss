@@ -26,7 +26,16 @@ import type { Document } from "../models.js";
 import { runDocumentStage, runDocuments, isCostCapExceeded } from "../pipeline/checkpoints.js";
 import { resolvePolicy } from "./pii-detect.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
-import { piiPolicyWithholds } from "@docslurp/shared";
+import { DocumentNotFoundError, DocumentOutOfScopeError } from "../db/missing-document.js";
+import { StaleExecutionError } from "../db/execution-ownership.js";
+import { jsonRowsText } from "../db/sql-helpers.js";
+import {
+  invalidateRunBriefsForDocument,
+  notifyBriefQueue,
+  recordRunBriefCandidates,
+  runBriefTablesPresent,
+} from "../db/run-brief-ledger.js";
+import { isPageWithheld, piiPolicyWithholds, piiWithholding, runBriefPiiPolicyFingerprint } from "@docslurp/shared";
 import { mapSearchText, scrubDocumentMap } from "../lib/pii-document-map.js";
 import { loadDocumentPiiWithholding } from "../pipeline/pii-gate.js";
 import { PdfRasterCache, PdfSourceCache } from "../pipeline/pdf-asset-cache.js";
@@ -158,6 +167,20 @@ export class DocumentMapStage implements Stage {
   async mapDocument(state: WorkflowState, document: Document, signal?: AbortSignal): Promise<BuiltMap> {
     const ops = this.ops();
     const sql = this.sqlFor(state);
+    // Capture expected materialization_generation BEFORE reading source bytes or PDF structure so any
+    // concurrent source revocation (retention or review) is rejected under the document lock on commit.
+    let expectedMaterializationGeneration: number | null = null;
+    if (state.executionGeneration !== undefined && state.run.orgId) {
+      const [preDoc] = await sql<{ materialization_generation: number | null }[]>`
+        select materialization_generation
+        from documents
+        where id = ${document.id} and org_id = ${state.run.orgId} and run_id = ${state.run.id}
+        limit 1
+      `;
+      if (preDoc !== undefined) {
+        expectedMaterializationGeneration = Number(preDoc.materialization_generation ?? 0);
+      }
+    }
     const source = await this.sources.get(document);
     // A corrupt or encrypted PDF degrades to text-only mapping instead of failing the stage.
     const structure = await ops.readStructure(source.path).catch((error): PdfStructure => {
@@ -348,7 +371,19 @@ export class DocumentMapStage implements Stage {
       ? uncoveredPages(nodes, pageCount, pageCount > COARSE_ALL_PAGES_ABOVE)
       : [];
 
-    await this.persist({ state, document, sql, built, structure, coarsePages, ops, sourcePath: source.path, text, signal });
+    await this.persist({
+      state,
+      document,
+      sql,
+      built,
+      structure,
+      coarsePages,
+      ops,
+      sourcePath: source.path,
+      text,
+      expectedMaterializationGeneration,
+      signal,
+    });
 
     // (7) coarse visual layer: scanned pages the map does not cover get page-image vectors (cost-capped).
     // Page-image embedding costs per page, so it runs only on explicit opt-in (`visualPages.coarseFallback`).
@@ -497,11 +532,14 @@ export class DocumentMapStage implements Stage {
 
   private async persist(args: {
     state: WorkflowState; document: Document; sql: Sql; built: BuiltMap; structure: PdfStructure; coarsePages: number[];
-    ops: DocumentMapOps; sourcePath: string; text: Map<number, string>; signal?: AbortSignal;
+    ops: DocumentMapOps; sourcePath: string; text: Map<number, string>; expectedMaterializationGeneration: number | null; signal?: AbortSignal;
   }): Promise<void> {
-    const { state, document, sql, built } = args;
+    const { state, document, sql, built, expectedMaterializationGeneration } = args;
     const pageCount = args.structure.pageCount;
-    await ensurePageRows(sql, document.id, pageCount);
+    const orgId = state.run.orgId ?? null;
+    if (!orgId) {
+      throw new DocumentOutOfScopeError(document.id, "org");
+    }
 
     // Coarse layer: one pdftotext call per contiguous span (not per page).
     const coarse = new Map<number, string>();
@@ -535,7 +573,15 @@ export class DocumentMapStage implements Stage {
       // The map's titles and terms are shown in lists and search and drive the deferred locator: anything that matches,
       // or that came from a page withheld now or by an earlier outcome, is dropped (pii-document-map.ts).
       if (policy.action !== "flag_for_review") {
-        const recorded = await loadDocumentPiiWithholding(sql as never, document.id);
+        const [scopedDoc] = await sql<{ status: string | null; metadata: unknown; indexing_mode: string | null }[]>`
+          select status, metadata #- '{pii,withheldArtifactUris}' as metadata, indexing_mode
+          from documents
+          where id = ${document.id} and org_id = ${orgId} and run_id = ${state.run.id}
+          limit 1
+        `;
+        const recorded = scopedDoc
+          ? piiWithholding({ status: scopedDoc.status, metadata: scopedDoc.metadata, indexingMode: scopedDoc.indexing_mode })
+          : { scope: "document" as const };
         const withheld = recorded.scope === "document" || (policy.action === "block_document" && blockedPages.length > 0)
           ? "all" as const
           : new Set([...(recorded.scope === "pages" ? recorded.pages : []), ...blockedPages]);
@@ -550,8 +596,82 @@ export class DocumentMapStage implements Stage {
     }
 
     const decisions = built.siphon?.decisions ?? [];
+    const tablesPresent = await runBriefTablesPresent(sql as never);
+    let notifyBrief = false;
     await sql.begin(async (tx) => {
       const q = tx as unknown as Sql;
+      // Canonical lock order & generation fence BEFORE reading or mutating pages or ledger rows.
+      if (state.executionGeneration !== undefined) {
+        const [liveRun] = await q<{ ok: boolean }[]>`
+          select true as ok
+          from project_runs
+          where id = ${state.run.id}
+            and org_id = ${orgId}
+            and execution_generation is not distinct from ${state.executionGeneration}::text
+            and status in ('queued', 'processing')
+            and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
+          for key share
+        `;
+        if (!liveRun?.ok) throw new StaleExecutionError();
+      }
+      const [ownedDoc] = await q<{
+        id: string;
+        status: string;
+        superseded_at: string | null;
+        purged_at: string | null;
+        source_materialization_blocked: boolean | null;
+        materialization_generation: number | null;
+      }[]>`
+        select id, status, superseded_at, purged_at, source_materialization_blocked, materialization_generation
+        from documents
+        where id = ${document.id}
+          and org_id = ${orgId}
+          and run_id = ${state.run.id}
+        for no key update
+      `;
+      if (!ownedDoc) {
+        const [found] = await q<{ org_ok: boolean; run_ok: boolean }[]>`
+          select coalesce(org_id = ${orgId}, false) as org_ok,
+                 coalesce(run_id = ${state.run.id}, false) as run_ok
+          from documents
+          where id = ${document.id}
+          limit 1
+        `;
+        if (found) {
+          const mismatch = !found.org_ok && !found.run_ok ? "org and run" as const : !found.org_ok ? "org" as const : "run" as const;
+          throw new DocumentOutOfScopeError(document.id, mismatch);
+        }
+        throw new DocumentNotFoundError(document.id);
+      }
+      if (
+        state.executionGeneration !== undefined &&
+        (ownedDoc.superseded_at !== null ||
+          ownedDoc.purged_at !== null ||
+          ownedDoc.source_materialization_blocked === true ||
+          ["failed", "cancelled", "pii_blocked"].includes(ownedDoc.status) ||
+          (expectedMaterializationGeneration !== null &&
+            Number(ownedDoc.materialization_generation ?? 0) !== expectedMaterializationGeneration))
+      ) {
+        throw new StaleExecutionError();
+      }
+      const mapAttemptToken = typeof state.stageAttemptToken === "function"
+        ? state.stageAttemptToken(document.id, this.name)
+        : null;
+      if (mapAttemptToken !== null) {
+        const [heldStage] = await q<{ ok: boolean }[]>`
+          select true as ok
+          from document_run_stage_states
+          where run_id = ${state.run.id}
+            and document_id = ${document.id}
+            and stage_name = ${this.name}
+            and status = 'processing'
+            and attempt_token = ${mapAttemptToken}
+          limit 1
+        `;
+        if (!heldStage?.ok) throw new StaleExecutionError();
+      }
+      await ensurePageRows(q as never, document.id, pageCount);
+
       await q`
         insert into document_maps (document_id, run_id, version, nodes, terms, label_segments, coverage, siphon_pages, siphon_decisions, search_text)
         values (${document.id}, ${state.run.id}, 1, ${sql.json(built.nodes as never)}, ${sql.json(built.terms as never)}, ${sql.json(built.segments as never)},
@@ -576,16 +696,50 @@ export class DocumentMapStage implements Stage {
         where s.document_id = ${document.id} and s.page_number = v.page
       `;
 
+      let replacedExistingPages = false;
+      const writtenCoarseIds = new Set<string>();
       if (coarseRows.length > 0) {
         const rows = coarseRows.map(([pageNumber, t]) => ({
           id: `${document.id}-page-${String(pageNumber).padStart(4, "0")}`, document_id: document.id, run_id: state.run.id,
           user_id: document.userId, page_number: pageNumber, text: t, token_estimate: Math.ceil(t.length / 4),
         }));
         for (let i = 0; i < rows.length; i += 200) {
-          await q`
-            insert into document_pages ${q(rows.slice(i, i + 200), "id", "document_id", "run_id", "user_id", "page_number", "text", "token_estimate")}
-            on conflict (id) do update set run_id = excluded.run_id, text = excluded.text, token_estimate = excluded.token_estimate
+          const slice = rows.slice(i, i + 200);
+          const upserted = await q<{ id: string; replaced: boolean }[]>`
+            with incoming as (
+              select r.id, r.document_id, r.run_id, r.user_id, r.page_number, r.text, r.token_estimate
+              from jsonb_to_recordset(${jsonRowsText(slice)}::text::jsonb) as r(
+                id text, document_id text, run_id text, user_id text, page_number integer, text text, token_estimate integer
+              )
+            ),
+            prior as (
+              select p.id, p.page_number, p.text
+              from document_pages p
+              join incoming inc on inc.id = p.id
+              where p.document_id = ${document.id}
+            ),
+            written as (
+              insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+              select inc.id, inc.document_id, inc.run_id, inc.user_id, inc.page_number, inc.text, inc.token_estimate
+              from incoming inc
+              on conflict (id) do update
+              set run_id = excluded.run_id,
+                  page_number = excluded.page_number,
+                  text = excluded.text,
+                  token_estimate = excluded.token_estimate
+              where document_pages.document_id = excluded.document_id
+              returning id, page_number, text
+            )
+            select
+              w.id,
+              (pr.id is not null and (pr.text is distinct from w.text or pr.page_number is distinct from w.page_number)) as replaced
+            from written w
+            left join prior pr on pr.id = w.id
           `;
+          for (const row of upserted) {
+            writtenCoarseIds.add(row.id);
+            if (row.replaced) replacedExistingPages = true;
+          }
         }
         const parsed = coarseRows.map(([p]) => p);
         await q`
@@ -612,18 +766,103 @@ export class DocumentMapStage implements Stage {
       // Under a withholding or redaction policy the outcome also records which pages this scan read (the rough text of
       // the coarse pages): every other page's pixels and text, and the source file, are withheld until a later read
       // scans them (materialize-pages.ts). A new run starts a new scan.
+      let withdrewBrief = false;
       if (policyWithholds || matchedPages.size > 0) {
-        await recordDeferredPiiMatch(q as never, document.id, {
+        const outcome = await recordDeferredPiiMatch(q as never, document.id, {
           pages: matchedPages, action: policy.action, runId: state.run.id, pageCount, sourceUri: this.storage.uri(document.sourceKey),
           ...(policyWithholds ? { scan: { pages: scannedPages, reset: true } } : {}),
           ...(scanText ? { matches: (text: string) => scanText(text).matches.length > 0 } : {}),
         });
+        if (outcome?.withdrewBrief || matchedPages.size > 0) withdrewBrief = true;
+      }
+      if (!withdrewBrief && (replacedExistingPages || blockedPages.length > 0)) {
+        await invalidateRunBriefsForDocument(q as never, document.id, { orgId, tablesPresent });
+        withdrewBrief = true;
+      }
+
+      if (
+        !withdrewBrief &&
+        !replacedExistingPages &&
+        blockedPages.length === 0 &&
+        matchedPages.size === 0 &&
+        writtenCoarseIds.size > 0 &&
+        tablesPresent &&
+        state.executionGeneration
+      ) {
+        // Fast-path enrollment check before reading full document metadata or building candidate arrays.
+        const [briefEnrolled] = await q<{ ok: boolean }[]>`
+          select true as ok
+          from project_run_briefs
+          where run_id = ${state.run.id}
+            and org_id = ${orgId}
+            and enrolled = true
+            and execution_generation = ${state.executionGeneration}
+            and work_status not in ('withdrawn', 'settled')
+          limit 1
+        `;
+        if (briefEnrolled?.ok) {
+          // Verify effective persisted PII outcome under the document lock before admitting candidates.
+          const [docPiiRow] = await q<{ status: string | null; metadata: unknown; indexing_mode: string | null }[]>`
+            select status, metadata, indexing_mode from documents where id = ${document.id}
+          `;
+          const effective = docPiiRow
+            ? piiWithholding({ status: docPiiRow.status, metadata: docPiiRow.metadata, indexingMode: docPiiRow.indexing_mode })
+            : { scope: "document" as const };
+          const rawPii =
+            docPiiRow?.metadata && typeof docPiiRow.metadata === "object" && !Array.isArray(docPiiRow.metadata)
+              ? ((docPiiRow.metadata as Record<string, unknown>).pii as Record<string, unknown> | null | undefined)
+              : null;
+          const effectiveBlockedOrRedacted =
+            effective.scope === "document" ||
+            effective.scope === "sections" ||
+            rawPii?.blocked === true ||
+            rawPii?.redacted === true ||
+            rawPii?.reviewRequired === true;
+
+          if (!effectiveBlockedOrRedacted) {
+            const candidatePages = coarseRows
+              .filter(([pageNumber]) => {
+                const pageId = `${document.id}-page-${String(pageNumber).padStart(4, "0")}`;
+                if (!writtenCoarseIds.has(pageId)) return false;
+                if (isPageWithheld(effective, pageNumber)) return false;
+                if (policy.enabled && !scannedPages.has(pageNumber) && effective.scannedPages !== undefined && !effective.scannedPages.has(pageNumber)) {
+                  return false;
+                }
+                return true;
+              })
+              .map(([pageNumber, text]) => ({
+                pageId: `${document.id}-page-${String(pageNumber).padStart(4, "0")}`,
+                pageNumber,
+                text,
+              }));
+            if (candidatePages.length > 0) {
+              notifyBrief = await recordRunBriefCandidates(q as never, {
+                orgId,
+                runId: state.run.id,
+                executionGeneration: state.executionGeneration,
+                documentId: document.id,
+                pages: candidatePages,
+                policyFingerprint: runBriefPiiPolicyFingerprint(policy),
+                piiProof: {
+                  mode: policy.enabled ? "deferred-map" : "none",
+                  scanToken: null,
+                  coverageType: policy.enabled ? "scanned_pages" : "no_policy",
+                  clearedAt: new Date().toISOString(),
+                },
+                tablesPresent,
+              });
+            }
+          }
+        }
       }
 
       if (built.title) {
         await q`update documents set metadata = metadata || ${sql.json({ mapTitle: built.title })} where id = ${document.id}`;
       }
     });
+    if (notifyBrief) {
+      notifyBriefQueue(sql as never);
+    }
 
     const fee = this.deps.pageMappedFeeUsd ?? Number.parseFloat(process.env.DOCSLURP_PAGE_MAPPED_FEE_USD ?? "0");
     if (built.pagesRead.length > 0) {

@@ -509,7 +509,7 @@ export class ArtifactStore {
 
     for (let index = 0; index < uniqueKeys.length; index += 1000) {
       const batch = uniqueKeys.slice(index, index + 1000);
-      await this.client.send(
+      const response = await this.client.send(
         new DeleteObjectsCommand({
           Bucket: this.bucket,
           Delete: {
@@ -518,6 +518,14 @@ export class ArtifactStore {
           }
         })
       );
+      const failures = (response?.Errors ?? []).filter((err) => err.Code !== "NoSuchKey");
+      if (failures.length > 0) {
+        const sample = failures
+          .slice(0, 5)
+          .map((err) => `${err.Key ?? "unknown"}:${err.Code ?? err.Message ?? "error"}`)
+          .join(", ");
+        throw new Error(`S3 DeleteObjects failed for ${failures.length} key(s): ${sample}`);
+      }
     }
   }
 

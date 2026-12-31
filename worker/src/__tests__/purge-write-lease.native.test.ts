@@ -72,7 +72,7 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
       values (${key}, ${uri}, ${table}, 'drainer', now() + interval '1 second')
       on conflict (table_key) do update set write_holder = excluded.write_holder, write_expires_at = excluded.write_expires_at`;
     const maintain = vi.spyOn(lanceMaintenance, "requestLanceDbMaintenance");
-    const storage = { bucket: "bucket", listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
+    const storage = { bucket: "bucket", listKeys: async () => ({ keys: [] }), listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
 
     const began = performance.now();
     await drainDocumentCleanupQueue(pg, storage, { graceSeconds: 0, batchSize: 10, deleteSources: false, lancedbRoot: root });
@@ -103,7 +103,7 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
         values (${documentId}, 'purgelease-org', 'purgelease-user', 'purgelease-ws', null, ${`extracts/${documentId}`}, false, false,
           '[{"backend":"lancedb","embeddingModel":"model/y","dimension":4}]'::jsonb, '{}', '{}', '2000-01-01')`;
     }
-    const storage = { bucket: "bucket", listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
+    const storage = { bucket: "bucket", listKeys: async () => ({ keys: [] }), listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
     const warn = vi.spyOn(console, "warn");
     const drain = () => drainDocumentCleanupQueue(pg, storage, { graceSeconds: 0, batchSize: 10, cleanupBatchSize: 1, deleteSources: false, lancedbRoot: root });
     const results = await Promise.all([drain(), drain(), drain()]);
@@ -134,7 +134,7 @@ describe.skipIf(!url)("a cleanup's LanceDB delete under the table's write lease"
         values (${documentId}, 'purgelease-org', 'purgelease-user', 'purgelease-ws', null, ${`extracts/${documentId}`}, false, false,
           '[{"backend":"lancedb","embeddingModel":"model/z","dimension":4}]'::jsonb, '{}', '{}', '2000-01-01')`;
     }
-    const storage = { bucket: "bucket", listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
+    const storage = { bucket: "bucket", listKeys: async () => ({ keys: [] }), listPrefix: async () => [], deletePrefix: async () => 0, deleteKeys: async () => undefined } as unknown as ArtifactStore;
     const warn = vi.spyOn(console, "warn");
     warn.mockClear();
     const log = vi.spyOn(console, "log");
