@@ -137,7 +137,7 @@ function stages(): Stage[] {
       const text = served ? await readFile(output, "utf8") : undefined;
       seen.push({ stage: "extract-markdown", documentId: document.id, pageCount: document.pageCount, served: text, ...(served ? { glyphs: firstPassResultGlyphs(currentPerfContext()) } : {}) });
       if (state.firstPassShard) expect(state.run.pipeline.documentExtraction.order.pdf).toEqual(["vm-pdf"]);
-      state.artifactLedger.recordDocument(document.id, "markdown", `s3://t/markdown/${document.id}.json`);
+      state.artifactLedger.recordDocument(document.id, "markdown", `s3://t/u1/r1/markdown/${document.id}.json`);
       return {
         markdownSha256: createHash("sha256").update(text ?? "vm").digest("hex"),
         ocrReadPages: ocrReadPages.get(document.id) ?? 0,
@@ -147,7 +147,7 @@ function stages(): Stage[] {
     // The ordinary loop's vision stage: replaces d0's Markdown (a reconciled version), leaves the others.
     perDocument("vision-extract", async (state, document) => {
       seen.push({ stage: "vision-extract", documentId: document.id });
-      if (visionReplaces.has(document.id)) state.artifactLedger.recordDocument(document.id, "markdown", `s3://t/markdown-reconciled/${document.id}.md`);
+      if (visionReplaces.has(document.id)) state.artifactLedger.recordDocument(document.id, "markdown", `s3://t/u1/r1/markdown-reconciled/${document.id}.md`);
     }),
     perDocument("pii-detect", async (_state, document) => {
       seen.push({ stage: "pii-detect", documentId: document.id });

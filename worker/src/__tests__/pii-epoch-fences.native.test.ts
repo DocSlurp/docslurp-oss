@@ -76,7 +76,7 @@ describe.skipIf(!url)("PII epoch fences", () => {
   const project = `${prefix}-ws`;
   const run = `${prefix}-run`;
   const doc = `${prefix}-doc`;
-  const file = (name: string) => `s3://b/${prefix}/${name}`;
+  const file = (name: string) => `s3://b/r20epoch-u1/${prefix}/${name}`;
   let pg: Sql;
   let store: Store;
 
@@ -347,9 +347,9 @@ describe.skipIf(!url)("PII epoch fences", () => {
     const pipeline = normalizePipelineFeatures({ piiPolicy: { enabled: true, patterns: ["ssn"], action: "redact_artifacts", allowlistPatterns: [] } });
     await pg`update project_runs set pipeline = ${pg.json(pipeline as never)} where id = ${run}`;
     const fixed = {
-      markdown: `r20epoch/extraction/${doc}.md`,
-      "canonical-document": `canonical/${doc}.json`,
-      "summary-evidence": `summary-evidence/${doc}.json`,
+      markdown: `r20epoch-u1/r20epoch/extraction/${doc}.md`,
+      "canonical-document": `r20epoch-u1/canonical/${doc}.json`,
+      "summary-evidence": `r20epoch-u1/summary-evidence/${doc}.json`,
     } as const;
     const unredacted = `Ship 40 GPUs to the bonded warehouse.\n\nCustoms broker SSN ${ssn} on file.`;
     const canonicalValue = { documentId: doc, blocks: [{ id: "b1", type: "paragraph", order: 0, text: unredacted, headingPath: [], pageNumber: 1, metadata: {} }] };
@@ -537,11 +537,11 @@ describe.skipIf(!url)("PII epoch fences", () => {
     await inActivity("extract-1", 1_000, async () => {
       const state = await load();
       await store.startDocumentStage(state, doc, "extract-markdown");
-      storage.objects.set(`${prefix}/extraction/${doc}.md`, pages.join("\f"));
-      storage.objects.set(`${prefix}/canonical/${doc}.json`, JSON.stringify(canonicalValue));
-      state.artifactLedger.record(`${doc}:markdown`, storage.uri(`${prefix}/extraction/${doc}.md`));
-      state.artifactLedger.record(`${doc}:canonical-document`, storage.uri(`${prefix}/canonical/${doc}.json`));
-      await store.completeDocumentStage(state, doc, "extract-markdown", storage.uri(`${prefix}/extraction/${doc}.md`), {});
+      storage.objects.set(`r20epoch-u1/${prefix}/extraction/${doc}.md`, pages.join("\f"));
+      storage.objects.set(`r20epoch-u1/${prefix}/canonical/${doc}.json`, JSON.stringify(canonicalValue));
+      state.artifactLedger.record(`${doc}:markdown`, storage.uri(`r20epoch-u1/${prefix}/extraction/${doc}.md`));
+      state.artifactLedger.record(`${doc}:canonical-document`, storage.uri(`r20epoch-u1/${prefix}/canonical/${doc}.json`));
+      await store.completeDocumentStage(state, doc, "extract-markdown", storage.uri(`r20epoch-u1/${prefix}/extraction/${doc}.md`), {});
       await store.updateProgress(state);
     });
     const sink = createPostgresPiiDetectionSink(workerUrl!);

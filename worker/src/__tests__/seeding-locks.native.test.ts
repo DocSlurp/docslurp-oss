@@ -26,13 +26,13 @@ async function seedPartialRun(pg: postgres.Sql, n: number) {
   await pg`insert into projects(id, org_id, user_id, name) values (${ids.project}, ${ids.org}, ${ids.user}, 'GPU purchase orders')`;
   await pg`insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, artifacts, total_documents)
     select 1, ${ids.source}, ${ids.org}, ${ids.user}, ${ids.project}, 'bulk-upload', 'completed', 'completed', ${pg.json(defaultPipelineFeatures as never)},
-      (select jsonb_object_agg(${tag} || '-s' || i || ':' || k, 's3://b/x/' || i || '/' || k)
+      (select jsonb_object_agg(${tag} || '-s' || i || ':' || k, 's3://b/' || ${ids.user} || '/x/' || i || '/' || k)
          from generate_series(1, ${n}) i cross join unnest(array['markdown','canonical-document','embeddings']) k), ${n}`;
   await pg`insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
     select ${tag} || '-s' || i, ${ids.org}, ${ids.user}, ${ids.project}, ${ids.source}, 'po.pdf', 'application/pdf', 'raw/po.pdf', 'completed', 1
     from generate_series(1, ${n}) i`;
   await pg`insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, artifact_uri, stats, completed_at)
-    select ${ids.source}, ${tag} || '-s' || i, st, 'completed', 1, 's3://b/x', '{}'::jsonb, now()
+    select ${ids.source}, ${tag} || '-s' || i, st, 'completed', 1, 's3://b/' || ${ids.user} || '/x', '{}'::jsonb, now()
     from generate_series(1, ${n}) i cross join unnest(${plan.reusedStages as string[]}::text[]) st`;
   await pg`insert into document_pages (id, document_id, run_id, user_id, page_number, text)
     select ${tag} || '-s' || i || '-p1', ${tag} || '-s' || i, ${ids.source}, ${ids.user}, 1, 'page' from generate_series(1, ${n}) i`;

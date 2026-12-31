@@ -9,7 +9,8 @@ import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
 import * as lanceConnection from "../stages/lancedb-connection.js";
 import { lanceTableKey } from "../stages/lancedb-write-queue.js";
-import { deleteLanceDbDocumentRows, artifactOwner, drainDocumentCleanupQueue, purgeSupersededDocuments, type DeleteVectorRows } from "../db/superseded-purge.js";
+import { deleteLanceDbDocumentRows, artifactOwner, drainDocumentCleanupQueue, drainStorageCleanupQueue, purgeSupersededDocuments, type DeleteVectorRows } from "../db/superseded-purge.js";
+import { watchSummaryTreeArtifact } from "../summary-tree/state-store.js";
 
 
 let db: PGlite;
@@ -131,6 +132,53 @@ describe("superseded version purge", () => {
     expect(vectorDeletes).toEqual(["v1"]);
     expect(deleted).toEqual(["u1/run-1/markdown/v1.md"]);
   }, 10_000);
+
+  it.skipIf(!realUrl)("defers a due artifact watch without 40P01 deadlock when concurrent publication holds the document lock", async () => {
+    await seedRun("run-watch");
+    await seedVersion({ id: "d-watch", runId: "run-watch", createdAt: "2026-01-01" });
+    await watchSummaryTreeArtifact(sql as never, {
+      scope: { orgId: "o1", projectId: "w" },
+      documentId: "d-watch",
+      artifactRoot: "u1/run-watch/summary-tree/d-watch",
+    });
+    await sql`
+      update storage_cleanup_queue
+      set not_before = now() - interval '1 minute'
+      where kind = 'summary_tree_document' and target = 'o1|w|d-watch|artifact-watch'
+    `;
+    const holder = await sql.reserve();
+    const { storage, deleted } = fakeStorage(["u1/run-watch/summary-tree/d-watch/tree.json"]);
+    try {
+      await holder`begin`;
+      await holder`select id from documents where id = 'd-watch' for no key update nowait`;
+      const res = await drainStorageCleanupQueue(sql as never, storage, {
+        graceSeconds: 0,
+        batchSize: 1,
+        deleteSources: true,
+        lancedbRoot: "/tmp/lance",
+      });
+      expect(res).toMatchObject({ purged: 0, failed: 0, deferred: 1 });
+      expect(deleted).toEqual([]);
+      // Concurrent watch conflict update completes cleanly with zero deadlock once drain rolled back:
+      await holder`
+        insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+        values ('summary_tree_document', 'o1', 'o1|w|d-watch|artifact-watch',
+          '{"projectId":"w","documentId":"d-watch","artifactWatch":true,"artifactRoots":["u1/run-watch/summary-tree/d-watch"]}'::jsonb,
+          'summary_tree_artifact_watch', now() + interval '1 day')
+        on conflict (kind, target) do update set payload = storage_cleanup_queue.payload
+      `;
+      await holder`commit`;
+    } finally {
+      await holder`rollback`.catch(() => {});
+      holder.release();
+    }
+    const [row] = await sql<{ attempts: number; future: boolean }[]>`
+      select attempts, (not_before > now()) as future
+      from storage_cleanup_queue
+      where kind = 'summary_tree_document' and target = 'o1|w|d-watch|artifact-watch'
+    `;
+    expect(row).toEqual({ attempts: 0, future: true });
+  }, 15_000);
 
   it("swaps versions atomically, then deletes the old version's derived data but keeps its tombstone and source", async () => {
     await seedRun("run-1");
