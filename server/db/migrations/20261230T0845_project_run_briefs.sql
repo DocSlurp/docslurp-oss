@@ -2568,13 +2568,14 @@ BEGIN
          FROM new_rows n
          WHERE n.canonical_id IS NOT NULL
             OR n.reindex_of IS NOT NULL
+            OR n.reused_from_document_id IS NOT NULL
             OR n.superseded_at IS NOT NULL
             OR n.archived_at IS NOT NULL
             OR n.purged_at IS NOT NULL
             OR n.status IN ('completed', 'pii_blocked')
             OR coalesce(n.metadata ? 'pii', false)
        ) THEN
-      RAISE EXCEPTION 'worker role cannot insert documents with canonical_id, reindex_of, superseded_at, purged_at, metadata.pii, or terminal/blocked status'
+      RAISE EXCEPTION 'worker role cannot insert documents with canonical_id, reindex_of, reused_from_document_id, superseded_at, purged_at, metadata.pii, or terminal/blocked status'
         USING ERRCODE = '55000';
     END IF;
     -- Worker roles cannot link inserted documents to cross-org documents via reuse/dedup/version columns.
@@ -3457,6 +3458,22 @@ BEGIN
                   (n.metadata->'pii' ? 'redacted')
                   AND jsonb_typeof(n.metadata->'pii'->'redacted') <> 'boolean'
                 )
+                OR (
+                  (n.metadata->'pii' ? 'reviewRequired')
+                  AND jsonb_typeof(n.metadata->'pii'->'reviewRequired') NOT IN ('boolean', 'null')
+                )
+                OR (
+                  (n.metadata->'pii' ? 'scanPending')
+                  AND jsonb_typeof(n.metadata->'pii'->'scanPending') NOT IN ('boolean', 'null')
+                )
+                OR (
+                  (n.metadata->'pii' ? 'scanComplete')
+                  AND jsonb_typeof(n.metadata->'pii'->'scanComplete') NOT IN ('boolean', 'null')
+                )
+                OR (
+                  (n.metadata->'pii' ? 'scope')
+                  AND jsonb_typeof(n.metadata->'pii'->'scope') NOT IN ('string', 'null')
+                )
               )
             )
             -- Any completed row carrying `metadata->'pii'` (even if pre-seeded prior to completion)
@@ -3471,8 +3488,9 @@ BEGIN
             )
             -- Any mutation (add, modify, or remove) of `metadata->'pii'` requires an enabled PII
             -- policy on the owning run; outside an active `pii-detect` stage on an active PII run,
-            -- stripping, `pii_blocked` mutation, and any weakening of existing PII withholding are
-            -- forbidden across ALL indexing modes (closes 2N-1, 2N-2, Security R31 BLOCKER 1, and R32-ADV-1).
+            -- stripping, `pii_blocked` mutation, fail-closed downgrades, and any weakening of existing
+            -- PII withholding are forbidden across ALL indexing modes (closes 2N-1, 2N-2, Security R31
+            -- BLOCKER 1, R32-ADV-1, R33-ADV-1, R33-ADV-2, and preserves Architect R33 #1/#2).
             OR (
               (o.metadata->'pii') IS DISTINCT FROM (n.metadata->'pii')
               AND (
@@ -3487,11 +3505,57 @@ BEGIN
                     -- Never strip `metadata->'pii'` or mutate a `pii_blocked` doc outside an active scan.
                     NOT coalesce(n.metadata ? 'pii', false)
                     OR o.status IS NOT DISTINCT FROM 'pii_blocked'
-                    -- Never weaken any existing PII withholding field (covers visual/map deferred & full modes).
+                    -- Never weaken any existing PII withholding or rewrite fail-closed states (R32-ADV-1, R33-ADV-2).
                     OR (
                       coalesce(o.metadata ? 'pii', false)
                       AND (
-                        jsonb_typeof(o.metadata->'pii') IS DISTINCT FROM 'object'
+                        -- Fail-closed old shapes (`PROBE-P2`, `PROBE-P3a/b`, `PROBE-P4`, `PROBE-P7`):
+                        -- treated as document-wide withheld; only upgrading to `scope='document'` or `blocked=true` is allowed.
+                        (
+                          (
+                            jsonb_typeof(o.metadata->'pii') IS DISTINCT FROM 'object'
+                            OR ((o.metadata->'pii' ? 'scanPending') AND jsonb_typeof(o.metadata->'pii'->'scanPending') NOT IN ('boolean', 'null'))
+                            OR ((o.metadata->'pii' ? 'scanComplete') AND jsonb_typeof(o.metadata->'pii'->'scanComplete') NOT IN ('boolean', 'null'))
+                            OR ((o.metadata->'pii' ? 'scope') AND jsonb_typeof(o.metadata->'pii'->'scope') NOT IN ('string', 'null'))
+                            OR (
+                              coalesce(o.metadata->'pii'->>'scope', 'none') = 'none'
+                              AND (o.metadata->'pii' ? 'withheldPages')
+                            )
+                            OR (
+                              coalesce(o.metadata->'pii'->>'scope', 'none') = 'pages'
+                              AND (
+                                NOT (o.metadata->'pii' ? 'withheldPages')
+                                OR jsonb_typeof(o.metadata->'pii'->'withheldPages') IS DISTINCT FROM 'array'
+                                OR jsonb_array_length(o.metadata->'pii'->'withheldPages') = 0
+                                OR EXISTS (
+                                  SELECT 1
+                                  FROM jsonb_array_elements(o.metadata->'pii'->'withheldPages') AS oe(val)
+                                  WHERE jsonb_typeof(oe.val) IS DISTINCT FROM 'number'
+                                     OR oe.val::text !~ '^[1-9][0-9]{0,8}$'
+                                )
+                              )
+                            )
+                          )
+                          AND NOT (
+                            coalesce(n.metadata->'pii'->>'scope', 'none') = 'document'
+                            OR (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
+                          )
+                        )
+                        -- Unmarked deferred docs (`PROBE-P1`, `R33-ADV-1` Repro 1): cannot flip `scanPending`
+                        -- or `scanComplete` to true outside an active `pii-detect` stage.
+                        OR (
+                          coalesce(o.indexing_mode, 'full') <> 'full'
+                          AND (o.metadata->'pii'->'scanPending') IS DISTINCT FROM 'true'::jsonb
+                          AND (o.metadata->'pii'->'scanComplete') IS DISTINCT FROM 'true'::jsonb
+                          AND (
+                            (n.metadata->'pii'->'scanPending') IS NOT DISTINCT FROM 'true'::jsonb
+                            OR (n.metadata->'pii'->'scanComplete') IS NOT DISTINCT FROM 'true'::jsonb
+                          )
+                          AND NOT (
+                            coalesce(n.metadata->'pii'->>'scope', 'none') = 'document'
+                            OR (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
+                          )
+                        )
                         OR (
                           (o.metadata->'pii' ? 'blocked')
                           AND (o.metadata->'pii'->'blocked') IS DISTINCT FROM 'false'::jsonb
@@ -3503,6 +3567,34 @@ BEGIN
                           AND (o.metadata->'pii'->'redacted') IS DISTINCT FROM 'false'::jsonb
                           AND (o.metadata->'pii'->'redacted') IS DISTINCT FROM 'null'::jsonb
                           AND (n.metadata->'pii'->'redacted') IS DISTINCT FROM 'true'::jsonb
+                        )
+                        OR (
+                          -- `redactedPages` monotonicity (`E2E-3`): never shrink `redactedPages`, and never
+                          -- narrow an unknown/omitted `redactedPages` on an already-redacted document.
+                          (o.metadata->'pii'->'redacted') IS NOT DISTINCT FROM 'true'::jsonb
+                          AND NOT (
+                            coalesce(n.metadata->'pii'->>'scope', 'none') = 'document'
+                            OR (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
+                          )
+                          AND (
+                            (
+                              (NOT (o.metadata->'pii' ? 'redactedPages') OR jsonb_typeof(o.metadata->'pii'->'redactedPages') IS DISTINCT FROM 'array')
+                              AND (n.metadata->'pii' ? 'redactedPages')
+                            )
+                            OR (
+                              jsonb_typeof(o.metadata->'pii'->'redactedPages') = 'array'
+                              AND (
+                                jsonb_typeof(n.metadata->'pii'->'redactedPages') IS DISTINCT FROM 'array'
+                                OR EXISTS (
+                                  SELECT oe.val
+                                  FROM jsonb_array_elements(o.metadata->'pii'->'redactedPages') AS oe(val)
+                                  EXCEPT
+                                  SELECT ne.val
+                                  FROM jsonb_array_elements(n.metadata->'pii'->'redactedPages') AS ne(val)
+                                )
+                              )
+                            )
+                          )
                         )
                         OR (
                           (o.metadata->'pii' ? 'reviewRequired')
@@ -3555,35 +3647,110 @@ BEGIN
                           )
                         )
                         OR (
-                          -- Advancing scanComplete/scanPending/scannedPages outside an active scan is
-                          -- permitted ONLY during deferred backfill adoption (`adoptBackfillVersions`)
-                          -- when `o.metadata.pii.scanPending = true` and a same-org `full-index` PII
-                          -- backfill temp document references `o.id` (uses `documents_reused_from_document_id_idx`).
+                          -- Advancing `scanPending`/`scanComplete`/`scannedPages` outside an active `pii-detect`
+                          -- stage is permitted ONLY for:
+                          -- (1) whole-document blocking (`scope='document'` or `blocked=true`),
+                          -- (2) on-demand deferred materialization (`materialize-pages.ts`, Architect R33 #1)
+                          --     on a completed deferred doc whose upload run is terminal (`completed`/`failed`/`cancelled`)
+                          --     and already marked `scanPending=true`,
+                          -- (3) validated partial-backfill adoption (`adoptBackfillVersions`) backed by a live
+                          --     app-created same-org, same-project, `full-index` `stageSubset` temp doc (`R33-ADV-1`), or
+                          -- (4) active `document-map` stage retry on a non-completed deferred document.
                           (
-                            (
-                              (n.metadata->'pii'->'scanComplete') IS NOT DISTINCT FROM 'true'::jsonb
-                              AND (o.metadata->'pii'->'scanComplete') IS DISTINCT FROM 'true'::jsonb
-                            )
-                            OR (
-                              (o.metadata->'pii'->'scanPending') IS NOT DISTINCT FROM 'true'::jsonb
-                              AND (n.metadata->'pii'->'scanPending') IS DISTINCT FROM 'true'::jsonb
-                            )
-                            OR (
-                              (n.metadata->'pii'->'scannedPages') IS DISTINCT FROM (o.metadata->'pii'->'scannedPages')
-                            )
+                            (n.metadata->'pii'->'scanPending') IS DISTINCT FROM (o.metadata->'pii'->'scanPending')
+                            OR (n.metadata->'pii'->'scanComplete') IS DISTINCT FROM (o.metadata->'pii'->'scanComplete')
+                            OR (n.metadata->'pii'->'scannedPages') IS DISTINCT FROM (o.metadata->'pii'->'scannedPages')
+                          )
+                          AND NOT (
+                            coalesce(n.metadata->'pii'->>'scope', 'none') = 'document'
+                            OR (n.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
                           )
                           AND NOT (
                             coalesce(o.indexing_mode, 'full') <> 'full'
                             AND (o.metadata->'pii'->'scanPending') IS NOT DISTINCT FROM 'true'::jsonb
-                            AND EXISTS (
-                              SELECT 1
-                              FROM public.documents td
-                              JOIN public.project_runs tr ON tr.id = td.run_id
-                              WHERE td.reused_from_document_id = o.id
-                                AND td.org_id = o.org_id
-                                AND td.superseded_at IS NULL
-                                AND tr.kind = 'full-index'
-                                AND (tr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+                            AND (
+                              (
+                                o.status = 'completed'
+                                AND own_run.status IN ('completed', 'failed', 'cancelled')
+                                AND (
+                                  (
+                                    (n.metadata->'pii'->'scanComplete') IS NOT DISTINCT FROM 'true'::jsonb
+                                    AND (n.metadata->'pii'->'scanPending') IS DISTINCT FROM 'true'::jsonb
+                                  )
+                                  OR (
+                                    (n.metadata->'pii'->'scanPending') IS NOT DISTINCT FROM 'true'::jsonb
+                                    AND (n.metadata->'pii'->'scanComplete') IS DISTINCT FROM 'true'::jsonb
+                                    AND jsonb_typeof(n.metadata->'pii'->'scannedPages') = 'array'
+                                    AND NOT EXISTS (
+                                      SELECT 1
+                                      FROM jsonb_array_elements(n.metadata->'pii'->'scannedPages') AS ne(val)
+                                      WHERE jsonb_typeof(ne.val) IS DISTINCT FROM 'number'
+                                         OR ne.val::text !~ '^[1-9][0-9]{0,8}$'
+                                         OR (coalesce(o.page_count, 0) > 0 AND (ne.val::text)::integer > o.page_count)
+                                    )
+                                    AND (
+                                      jsonb_typeof(o.metadata->'pii'->'scannedPages') IS DISTINCT FROM 'array'
+                                      OR NOT EXISTS (
+                                        SELECT oe.val
+                                        FROM jsonb_array_elements(o.metadata->'pii'->'scannedPages') AS oe(val)
+                                        EXCEPT
+                                        SELECT ne.val
+                                        FROM jsonb_array_elements(n.metadata->'pii'->'scannedPages') AS ne(val)
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                              OR (
+                                o.status = 'completed'
+                                AND EXISTS (
+                                  SELECT 1
+                                  FROM public.documents td
+                                  JOIN public.project_runs tr ON tr.id = td.run_id
+                                  WHERE td.reused_from_document_id = o.id
+                                    AND td.org_id = o.org_id
+                                    AND td.project_id = o.project_id
+                                    AND td.superseded_at IS NULL
+                                    AND td.purged_at IS NULL
+                                    AND coalesce(td.indexing_mode, 'full') <> 'full'
+                                    AND td.status NOT IN ('failed', 'cancelled', 'pii_blocked')
+                                    AND tr.status IN ('queued', 'processing')
+                                    AND tr.kind = 'full-index'
+                                    AND jsonb_typeof(tr.pipeline->'stageSubset') = 'array'
+                                    AND jsonb_array_length(tr.pipeline->'stageSubset') > 0
+                                    AND (tr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+                                    AND public.docslurp_run_brief_pii_policy_fingerprint(tr.pipeline)
+                                        = public.docslurp_run_brief_pii_policy_fingerprint(own_run.pipeline)
+                                    AND NOT EXISTS (
+                                      SELECT 1
+                                      FROM public.document_run_stage_states st
+                                      WHERE st.document_id = td.id
+                                        AND st.run_id = td.run_id
+                                        AND st.status = 'failed'
+                                    )
+                                    AND coalesce(td.metadata->'pii'->>'scope', 'none') = 'none'
+                                    AND (td.metadata->'pii'->'blocked') IS DISTINCT FROM 'true'::jsonb
+                                    AND (td.metadata->'pii'->'redacted') IS DISTINCT FROM 'true'::jsonb
+                                    AND (td.metadata->'pii'->'reviewRequired') IS DISTINCT FROM 'true'::jsonb
+                                    AND NOT (coalesce(td.metadata->'pii', '{}'::jsonb) ? 'withheldPages')
+                                    AND (
+                                      (td.metadata->'pii'->'scanComplete') IS NOT DISTINCT FROM 'true'::jsonb
+                                      OR jsonb_typeof(td.metadata->'pii'->'scannedPages') = 'array'
+                                    )
+                                )
+                              )
+                              OR (
+                                o.status IS DISTINCT FROM 'completed'
+                                AND own_run.status IN ('queued', 'processing')
+                                AND EXISTS (
+                                  SELECT 1
+                                  FROM public.document_run_stage_states dm
+                                  WHERE dm.document_id = o.id
+                                    AND dm.run_id = o.run_id
+                                    AND dm.stage_name = 'document-map'
+                                    AND dm.status = 'processing'
+                                )
+                              )
                             )
                           )
                         )
@@ -3850,16 +4017,83 @@ BEGIN
         USING ERRCODE = '55000';
     END IF;
 
-    -- Worker roles cannot reassign documents.org_id, user_id, project_id, run_id, reindex_of, created_at, or indexing_mode
-    -- (prevents moving live documents onto expired runs, forging version/reindex chains, or upgrading/downgrading indexing_mode).
+    -- Worker roles cannot reassign documents.org_id, user_id, project_id, run_id, reindex_of,
+    -- reused_from_document_id, or created_at (`reused_from_document_id` is set only by the app
+    -- server on INSERT; FK ON DELETE SET NULL runs at pg_trigger_depth() > 1).
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
-         SELECT o.id, o.org_id, o.user_id, o.project_id, o.run_id, o.reindex_of, o.created_at, o.indexing_mode FROM old_rows o
+         SELECT o.id, o.org_id, o.user_id, o.project_id, o.run_id, o.reindex_of, o.reused_from_document_id, o.created_at FROM old_rows o
          EXCEPT
-         SELECT n.id, n.org_id, n.user_id, n.project_id, n.run_id, n.reindex_of, n.created_at, n.indexing_mode FROM new_rows n
+         SELECT n.id, n.org_id, n.user_id, n.project_id, n.run_id, n.reindex_of, n.reused_from_document_id, n.created_at FROM new_rows n
        ) THEN
-      RAISE EXCEPTION 'worker role cannot mutate documents ownership, run_id, reindex_of, created_at, or indexing_mode columns'
+      RAISE EXCEPTION 'worker role cannot mutate documents ownership, run_id, reindex_of, reused_from_document_id, or created_at columns'
         USING ERRCODE = '55000';
+    END IF;
+
+    -- Worker roles cannot mutate documents.indexing_mode EXCEPT validated deferred partial-backfill
+    -- adoption (`adoptBackfillDocuments`: e.g. `map -> visual`, both non-`full`, backed by a live
+    -- app-created same-org, same-project `full-index` `stageSubset` temp document; Architect R33 #2).
+    IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
+       AND EXISTS (
+         SELECT o.id, o.indexing_mode FROM old_rows o
+         EXCEPT
+         SELECT n.id, n.indexing_mode FROM new_rows n
+       ) THEN
+      IF (
+        SELECT count(*)
+        FROM old_rows o
+        JOIN new_rows n ON n.id = o.id
+        LEFT JOIN LATERAL (
+          SELECT r.id, r.pipeline
+          FROM public.project_runs r
+          WHERE r.id = o.run_id
+          LIMIT 1
+        ) own_run ON true
+        WHERE o.indexing_mode IS DISTINCT FROM n.indexing_mode
+          AND NOT (
+            o.status = 'completed'
+            AND o.superseded_at IS NULL
+            AND o.purged_at IS NULL
+            AND o.archived_at IS NULL
+            AND coalesce(o.indexing_mode, 'full') <> 'full'
+            AND coalesce(n.indexing_mode, 'full') <> 'full'
+            AND EXISTS (
+              SELECT 1
+              FROM public.documents td
+              JOIN public.project_runs tr ON tr.id = td.run_id
+              WHERE td.reused_from_document_id = o.id
+                AND td.org_id = o.org_id
+                AND td.project_id = o.project_id
+                AND td.superseded_at IS NULL
+                AND td.purged_at IS NULL
+                AND td.indexing_mode IS NOT DISTINCT FROM n.indexing_mode
+                AND td.status NOT IN ('failed', 'cancelled', 'pii_blocked')
+                AND tr.status IN ('queued', 'processing')
+                AND tr.kind = 'full-index'
+                AND jsonb_typeof(tr.pipeline->'stageSubset') = 'array'
+                AND jsonb_array_length(tr.pipeline->'stageSubset') > 0
+                AND (
+                  coalesce((own_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb, false)
+                    = coalesce((tr.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb, false)
+                )
+                AND (
+                  NOT coalesce((own_run.pipeline->'piiPolicy'->'enabled') = 'true'::jsonb, false)
+                  OR public.docslurp_run_brief_pii_policy_fingerprint(tr.pipeline)
+                     = public.docslurp_run_brief_pii_policy_fingerprint(own_run.pipeline)
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM public.document_run_stage_states st
+                  WHERE st.document_id = td.id
+                    AND st.run_id = td.run_id
+                    AND st.status = 'failed'
+                )
+            )
+          )
+      ) > 0 THEN
+        RAISE EXCEPTION 'worker role cannot mutate documents.indexing_mode outside validated partial-backfill adoption'
+          USING ERRCODE = '55000';
+      END IF;
     END IF;
 
     -- Worker roles cannot mutate documents.canonical_id except clearing it to NULL while retiring an
@@ -6772,16 +7006,10 @@ BEGIN
             OR jsonb_typeof(q.payload->'generation') <> 'number'
             OR (q.payload->>'generation') !~ '^[0-9]{1,18}$'
             OR (q.payload->>'generation')::bigint >= t.build_generation
-            -- Older cleanup rows still legitimately remove leftover nodes of unfinished generic
-            -- `partial`, `skipped`, or `pending` trees (HEAD & N-1 `removeDocumentSummaryTree`),
-            -- while keeping `ready` and the 3 pre-build `partial` states protected (Architect R32 #2).
-            OR (
-              t.status IS DISTINCT FROM 'ready'
-              AND NOT (
-                t.status IS NOT DISTINCT FROM 'partial'
-                AND coalesce(t.error, '') IN ('leaf-vectors-unusable', 'embedding-space-mismatch', 'node-cap')
-              )
-            )
+            -- Older cleanup rows preserve only servable `ready` trees across both HEAD and N-1
+            -- `removeDocumentSummaryTree`; non-ready trees allow leftover node removal when a
+            -- qualifying cleanup queue entry already exists (Architect R32 #2 & R33 #3).
+            OR t.status IS DISTINCT FROM 'ready'
           )
       )
       AND d.superseded_at IS NULL
@@ -6888,6 +7116,10 @@ BEGIN
       AND NEW.blocked_reason IS NOT DISTINCT FROM OLD.blocked_reason
       AND NEW.resume_after IS NOT DISTINCT FROM OLD.resume_after
       AND NEW.finished_at IS NOT DISTINCT FROM OLD.finished_at
+      AND NEW.started_at IS NOT DISTINCT FROM OLD.started_at
+      AND NEW.last_attempt_at IS NOT DISTINCT FROM OLD.last_attempt_at
+      AND NEW.parked_since IS NOT DISTINCT FROM OLD.parked_since
+      AND NEW.park_count IS NOT DISTINCT FROM OLD.park_count
       AND NEW.lease_owner IS NOT DISTINCT FROM OLD.lease_owner
       AND NEW.lease_expires_at IS NOT DISTINCT FROM OLD.lease_expires_at
     ) THEN

@@ -5315,17 +5315,35 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       });
     });
     // Also verify pre-build ready -> partial -> building -> ready via real writeSummaryTreeState under
-    // docslurp_worker on a completed run WITH an active summary_tree_jobs row (backfill-job.ts), while
-    // node DELETE remains blocked (3H-1a), and once the job completes:
-    // - partial -> building (3H-1b), partial(node-cap) -> partial(rows-removed) (1g-1/1g-2),
-    //   partial(node-cap) -> partial(null), partial(node-cap) -> skipped (1g-3), and terminal job tampering (2b-3)
-    //   are all refused (55000)!
+    // docslurp_worker on a completed run WITH an active summary_tree_jobs row (backfill-job.ts),
+    // verify node DELETE on a pre-build partial tree WITHOUT a queue row (d29-ord-comp) is blocked (3H-1a),
+    // verify terminal job settlement freezes started_at/last_attempt_at/parked_since/park_count (Security R33 #1),
+    // and once the job completes, partial -> building (3H-1b), partial(node-cap) -> rows-removed (1g-1/1g-2),
+    // partial(node-cap) -> null, partial(node-cap) -> skipped (1g-3), and terminal tampering (2b-3) are all refused!
     await sql`
-      insert into summary_tree_jobs (id, org_id, project_id, user_id, status, max_cost_cents, outstanding_calls)
-      values ('stj32-o1', 'o1', 'p1', 'u1', 'running', 500, 1)
+      insert into document_summary_tree_nodes (id, document_id, org_id, project_id, run_id, node_hash, level, parent_id, ordinal, status, chunk_start, chunk_end, page_start, page_end)
+      values ('n34-ord', 'd29-ord-comp', 'o2', 'p2', 'r27_pii_act', 'h34', 1, null, 0, 'ready', 0, 1, 1, 1)
+      on conflict (id) do nothing
+    `;
+    await sql`
+      insert into summary_tree_jobs (id, org_id, project_id, user_id, status, max_cost_cents, outstanding_calls, started_at, last_attempt_at, parked_since, park_count)
+      values ('stj32-o1', 'o1', 'p1', 'u1', 'running', 500, 1, now() - interval '5 minutes', now() - interval '1 minute', now() - interval '2 minutes', 2)
     `;
     await sql.begin(async (tx) => {
       await tx`set local role docslurp_worker`;
+      // Without a storage_cleanup_queue row, pre-build ready -> partial keeps nodes protected from DELETE (3H-1a):
+      await tx.savepoint(async (sp) => {
+        await writeSummaryTreeState(sp as unknown as postgres.Sql, {
+          scope: { orgId: "o2", projectId: "p2" },
+          documentId: "d29-ord-comp",
+          runId: "r27_pii_act",
+          status: "partial",
+          error: "node-cap",
+        });
+        await expect(
+          sp.savepoint((sp2) => sp2`delete from document_summary_tree_nodes where document_id = 'd29-ord-comp'`),
+        ).rejects.toMatchObject({ code: "55000" });
+      });
       for (const preBuildReason of ["leaf-vectors-unusable", "embedding-space-mismatch", "node-cap"]) {
         await tx.savepoint(async (sp) => {
           await writeSummaryTreeState(sp as unknown as postgres.Sql, {
@@ -5335,9 +5353,6 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
             status: "partial",
             error: preBuildReason,
           });
-          await expect(
-            sp.savepoint((sp2) => sp2`delete from document_summary_tree_nodes where document_id = 'd_done'`),
-          ).rejects.toMatchObject({ code: "55000" });
           await writeSummaryTreeState(sp as unknown as postgres.Sql, {
             scope: { orgId: "o1", projectId: "p1" },
             documentId: "d_done",
@@ -5354,7 +5369,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           });
         });
       }
-      // Leave d_done partial(node-cap) and finish the job, then prove all 1g/2b-3/3H-1b chains are refused:
+      // Leave d_done partial(node-cap) and finish the job, then prove all 1g/2b-3/3H-1b/Security-R33 checks:
       await writeSummaryTreeState(tx as unknown as postgres.Sql, {
         scope: { orgId: "o1", projectId: "p1" },
         documentId: "d_done",
@@ -5363,8 +5378,34 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         error: "node-cap",
       });
       await tx`update summary_tree_jobs set status = 'completed', finished_at = now() where id = 'stj32-o1'`;
-      // Late outstanding-call settlement on terminal job succeeds, then further terminal mutations are refused (2b-3):
+      const [beforeSettle] = await tx<Record<string, unknown>[]>`
+        select status, error, documents_ready, documents_skipped, documents_partial, nodes_built,
+          cursor, blocked_reason, resume_after, finished_at, started_at, last_attempt_at,
+          parked_since, park_count, lease_owner, lease_expires_at
+        from summary_tree_jobs where id = 'stj32-o1'
+      `;
+      // Security R33 #1: Mutating started_at/last_attempt_at/parked_since/park_count during terminal settlement is refused:
+      await expect(
+        tx.savepoint((sp) => sp`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5, started_at = now() where id = 'stj32-o1'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5, last_attempt_at = now() where id = 'stj32-o1'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5, parked_since = null where id = 'stj32-o1'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5, park_count = 0 where id = 'stj32-o1'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Valid late outstanding-call settlement succeeds and leaves the full non-accounting record identical:
       await tx`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5 where id = 'stj32-o1'`;
+      const [afterSettle] = await tx<Record<string, unknown>[]>`
+        select status, error, documents_ready, documents_skipped, documents_partial, nodes_built,
+          cursor, blocked_reason, resume_after, finished_at, started_at, last_attempt_at,
+          parked_since, park_count, lease_owner, lease_expires_at
+        from summary_tree_jobs where id = 'stj32-o1'
+      `;
+      expect(afterSettle).toEqual(beforeSettle);
       await expect(
         tx.savepoint((sp) => sp`update summary_tree_jobs set documents_ready = 999, error = 'tampered' where id = 'stj32-o1'`),
       ).rejects.toMatchObject({ code: "55000" });
@@ -5391,6 +5432,116 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         `),
       ).rejects.toMatchObject({ code: "55000" });
     });
+    // Round 34 regressions (Architect R33 #1/#2 + Adversarial R33-ADV-1 & R33-ADV-2):
+    // 1. Real recordDeferredPiiMatch scan progress on completed deferred map doc (all 3 cases) passes under docslurp_worker.
+    // 2. Real adoptBackfillDocuments map -> visual mode switch + carried scanComplete passes under docslurp_worker.
+    // 3. Adversarial R33-ADV-1 (reused_from_document_id write, unmarked scanPending flip, active-run scanComplete)
+    //    and R33-ADV-2 (P1, P2, P3a/b, P4, E2E-3) are all refused with 55000!
+    await sql`
+      insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, execution_generation, lease_expires_at, pipeline, monthly_reservation_cents)
+      values
+        ('r34_fi_bf', 'o2', 'u2', 'p2', 'full-index', 'processing', 'page-embed', 'gen-34-bf', now() + interval '5 minutes', '{"piiPolicy":{"enabled":true},"stageSubset":["page-embed"]}'::jsonb, 100)
+    `;
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, indexing_mode, page_count, canonical_id, reused_from_document_id, metadata)
+      values
+        ('d34-map-prog', 'o2', 'u2', 'p2', 'r32_pii_done', 'prog.pdf', 'application/pdf', 'u2/r32_pii_done/raw/prog.pdf', 'completed', 'map', 3, 'd34-map-prog', null, '{"pii":{"scope":"none","action":"block_indexing","pageCount":3,"scanPending":true,"scannedPages":[1],"withheldArtifactUris":[]}}'::jsonb),
+        ('d34-map-bf-src', 'o2', 'u2', 'p2', 'r32_pii_done', 'bf.pdf', 'application/pdf', 'u2/r32_pii_done/raw/bf.pdf', 'completed', 'map', 2, 'd34-map-bf-src', null, '{"pii":{"scope":"none","action":"block_indexing","pageCount":2,"scanPending":true,"scannedPages":[1],"withheldArtifactUris":[]}}'::jsonb),
+        ('d34-map-bf-tmp', 'o2', 'u2', 'p2', 'r34_fi_bf', 'bf.pdf', 'application/pdf', 'u2/r32_pii_done/raw/bf.pdf', 'processing', 'visual', 2, 'd34-map-bf-src', 'd34-map-bf-src', '{"pii":{"scope":"none","scanComplete":true}}'::jsonb),
+        ('d34-map-act-pend', 'o2', 'u2', 'p2', 'r27_pii_act', 'actp.pdf', 'application/pdf', 'u2/r27_pii_act/raw/actp.pdf', 'completed', 'map', 2, 'd34-map-act-pend', null, '{"pii":{"scope":"none","scanPending":true,"scannedPages":[]}}'::jsonb),
+        ('d34-p1-unmarked', 'o2', 'u2', 'p2', 'r32_pii_done', 'p1.pdf', 'application/pdf', 'u2/r32_pii_done/raw/p1.pdf', 'completed', 'visual', 2, 'd34-p1-unmarked', null, '{"pii":{"scope":"none","scannedPages":[1,2]}}'::jsonb),
+        ('d34-p2-badtype', 'o2', 'u2', 'p2', 'r32_pii_done', 'p2.pdf', 'application/pdf', 'u2/r32_pii_done/raw/p2.pdf', 'completed', 'visual', 2, 'd34-p2-badtype', null, '{"pii":{"scope":"none","scanPending":true,"scannedPages":[1],"scanComplete":"bad"}}'::jsonb),
+        ('d34-p3-empty', 'o2', 'u2', 'p2', 'r32_pii_done', 'p3.pdf', 'application/pdf', 'u2/r32_pii_done/raw/p3.pdf', 'completed', 'visual', 2, 'd34-p3-empty', null, '{"pii":{"scope":"pages","withheldPages":[],"scanComplete":true}}'::jsonb),
+        ('d34-p4-nonewp', 'o2', 'u2', 'p2', 'r32_pii_done', 'p4.pdf', 'application/pdf', 'u2/r32_pii_done/raw/p4.pdf', 'completed', 'visual', 2, 'd34-p4-nonewp', null, '{"pii":{"scope":"none","withheldPages":[1],"scanComplete":true}}'::jsonb),
+        ('d34-e2e3-redp', 'o2', 'u2', 'p2', 'r32_pii_done', 'e3.pdf', 'application/pdf', 'u2/r32_pii_done/raw/e3.pdf', 'completed', 'visual', 2, 'd34-e2e3-redp', null, '{"pii":{"redacted":true,"redactedPages":[1,2],"scanComplete":true}}'::jsonb)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Architect R33 #1: all 3 deferred scan progress cases pass via real recordDeferredPiiMatch under docslurp_worker:
+      await tx.savepoint(async (sp) => {
+        await recordDeferredPiiMatch(sp as never, "d34-map-prog", {
+          pages: new Map(), action: "block_indexing", runId: "r32_pii_done", pageCount: 3, sourceUri: "",
+          scan: { pages: new Set([2]), reset: false },
+        });
+        const [r1] = await sp<{ pii: { scannedPages?: number[]; scanPending?: boolean } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd34-map-prog'
+        `;
+        expect(r1?.pii.scanPending).toBe(true);
+        expect(r1?.pii.scannedPages).toEqual([1, 2]);
+      });
+      await tx.savepoint(async (sp) => {
+        await recordDeferredPiiMatch(sp as never, "d34-map-prog", {
+          pages: new Map([[2, ["email"]]]), action: "block_indexing", runId: "r32_pii_done", pageCount: 3,
+          sourceUri: "s3://bucket/u2/r32_pii_done/raw/prog.pdf",
+          scan: { pages: new Set([2]), reset: false },
+        });
+        const [r2] = await sp<{ pii: { withheldPages?: number[]; scannedPages?: number[] } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd34-map-prog'
+        `;
+        expect(r2?.pii.withheldPages).toEqual([2]);
+        expect(r2?.pii.scannedPages).toEqual([1, 2]);
+      });
+      await tx.savepoint(async (sp) => {
+        await recordDeferredPiiMatch(sp as never, "d34-map-prog", {
+          pages: new Map(), action: "block_indexing", runId: "r32_pii_done", pageCount: 3, sourceUri: "",
+          scan: { pages: new Set([2, 3]), reset: false },
+        });
+        const [r3] = await sp<{ pii: { scanComplete?: boolean; scanPending?: boolean } }[]>`
+          select metadata->'pii' as pii from documents where id = 'd34-map-prog'
+        `;
+        expect(r3?.pii.scanComplete).toBe(true);
+        expect(r3?.pii.scanPending).toBeUndefined();
+      });
+      // Architect R33 #2: real adoptBackfillDocuments map -> visual + carried scanComplete passes under docslurp_worker:
+      await tx.savepoint(async (sp) => {
+        const adopted = await adoptBackfillDocuments(sp as unknown as postgres.Sql, "r34_fi_bf", {
+          DOCSLURP_DEFERRED_PROFILES: "1",
+        });
+        expect(adopted).toEqual(["d34-map-bf-tmp"]);
+        const [src] = await sp<{ indexing_mode: string; pii: { scanComplete?: boolean } }[]>`
+          select indexing_mode, metadata->'pii' as pii from documents where id = 'd34-map-bf-src'
+        `;
+        expect(src?.indexing_mode).toBe("visual");
+        expect(src?.pii.scanComplete).toBe(true);
+      });
+      // Adversarial R33-ADV-1: worker cannot mutate reused_from_document_id, forge it on INSERT, or flip
+      // scanComplete on an active-run completed deferred doc without a valid backfill temp:
+      await expect(
+        tx.savepoint((sp) => sp`update documents set reused_from_document_id = 'd34-p1-unmarked' where id = 'd32-pii-red-full'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, indexing_mode, page_count, reused_from_document_id)
+          values ('d34-forged-td', 'o2', 'u2', 'p2', 'r34_fi_bf', 'f.pdf', 'application/pdf', 'u2/r34_fi_bf/raw/f.pdf', 'processing', 'visual', 1, 'd34-map-act-pend')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set metadata = '{"pii":{"scope":"none","scanComplete":true}}'::jsonb where id = 'd34-map-act-pend'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R33-ADV-2: fail-closed shapes (P1, P2, P3, P4) and redactedPages erasure (E2E-3) all refused:
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = jsonb_set(metadata, '{pii,scanPending}', 'true'::jsonb) where id = 'd34-p1-unmarked'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"none","scanPending":true,"scannedPages":[1]}}'::jsonb where id = 'd34-p2-badtype'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"pages","withheldPages":[999999],"scanComplete":true}}'::jsonb where id = 'd34-p3-empty'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"scope":"pages","withheldPages":[1],"scanComplete":true}}'::jsonb where id = 'd34-p4-nonewp'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"redacted":true,"redactedPages":[],"scanComplete":true}}'::jsonb where id = 'd34-e2e3-redp'`),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`delete from document_summary_tree_nodes where id = 'n34-ord'`;
+    await sql`delete from documents where id in ('d34-map-prog', 'd34-map-bf-src', 'd34-map-bf-tmp', 'd34-map-act-pend', 'd34-p1-unmarked', 'd34-p2-badtype', 'd34-p3-empty', 'd34-p4-nonewp', 'd34-e2e3-redp')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d34-map-prog', 'd34-map-bf-src', 'd34-map-bf-tmp', 'd34-map-act-pend', 'd34-p1-unmarked', 'd34-p2-badtype', 'd34-p3-empty', 'd34-p4-nonewp', 'd34-e2e3-redp')`;
+    await sql`delete from project_runs where id = 'r34_fi_bf'`;
+    await sql`delete from storage_cleanup_queue where target = 'u2/r34_fi_bf/'`;
     // Architect R32 #2: Older generation (0 < build_generation 1) summary_tree_document queue entry
     // CAN delete leftover nodes of unfinished generic partial (error IS NULL), skipped (short),
     // and stale abandoned building trees under docslurp_worker!
