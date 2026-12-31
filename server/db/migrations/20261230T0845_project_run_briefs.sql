@@ -3434,7 +3434,7 @@ BEGIN
             AND s.stage_name = 'pii-detect'
             AND s.status = 'processing'
           LIMIT 1
-        ) active_scan ON o.status = 'completed'
+        ) active_scan ON (o.metadata->'pii') IS DISTINCT FROM (n.metadata->'pii')
         WHERE (coalesce(n.metadata ? 'pii', false) OR coalesce(o.metadata ? 'pii', false))
           AND (o.status IS DISTINCT FROM n.status OR (o.metadata->'pii') IS DISTINCT FROM (n.metadata->'pii'))
           AND (
@@ -3470,59 +3470,162 @@ BEGIN
               )
             )
             -- Any mutation (add, modify, or remove) of `metadata->'pii'` requires an enabled PII
-            -- policy on the owning run, plus active-run/active-scan authorization for completed rows
-            -- (closes 2N-1, 2N-2, and Security R31 BLOCKER 1).
+            -- policy on the owning run; outside an active `pii-detect` stage on an active PII run,
+            -- stripping, `pii_blocked` mutation, and any weakening of existing PII withholding are
+            -- forbidden across ALL indexing modes (closes 2N-1, 2N-2, Security R31 BLOCKER 1, and R32-ADV-1).
             OR (
               (o.metadata->'pii') IS DISTINCT FROM (n.metadata->'pii')
               AND (
                 own_run.id IS NULL
                 OR (own_run.pipeline->'piiPolicy'->'enabled') IS DISTINCT FROM 'true'::jsonb
                 OR (
-                  -- Stripping an existing `metadata->'pii'` on an already-completed document
-                  -- ALWAYS requires an active PII-enabled run with an active `pii-detect` stage.
-                  o.status = 'completed'
-                  AND NOT coalesce(n.metadata ? 'pii', false)
-                  AND NOT (
+                  NOT (
                     own_run.status IN ('queued', 'processing')
                     AND active_scan.ok IS NOT NULL
                   )
-                )
-                OR (
-                  o.indexing_mode = 'full'
-                  AND (o.status = 'completed' OR n.status = 'completed')
-                  AND NOT (
-                    own_run.status IN ('queued', 'processing')
-                    AND (
-                      o.status IS DISTINCT FROM 'completed'
-                      OR active_scan.ok IS NOT NULL
+                  AND (
+                    -- Never strip `metadata->'pii'` or mutate a `pii_blocked` doc outside an active scan.
+                    NOT coalesce(n.metadata ? 'pii', false)
+                    OR o.status IS NOT DISTINCT FROM 'pii_blocked'
+                    -- Never weaken any existing PII withholding field (covers visual/map deferred & full modes).
+                    OR (
+                      coalesce(o.metadata ? 'pii', false)
+                      AND (
+                        jsonb_typeof(o.metadata->'pii') IS DISTINCT FROM 'object'
+                        OR (
+                          (o.metadata->'pii' ? 'blocked')
+                          AND (o.metadata->'pii'->'blocked') IS DISTINCT FROM 'false'::jsonb
+                          AND (o.metadata->'pii'->'blocked') IS DISTINCT FROM 'null'::jsonb
+                          AND (n.metadata->'pii'->'blocked') IS DISTINCT FROM 'true'::jsonb
+                        )
+                        OR (
+                          (o.metadata->'pii' ? 'redacted')
+                          AND (o.metadata->'pii'->'redacted') IS DISTINCT FROM 'false'::jsonb
+                          AND (o.metadata->'pii'->'redacted') IS DISTINCT FROM 'null'::jsonb
+                          AND (n.metadata->'pii'->'redacted') IS DISTINCT FROM 'true'::jsonb
+                        )
+                        OR (
+                          (o.metadata->'pii' ? 'reviewRequired')
+                          AND (o.metadata->'pii'->'reviewRequired') IS DISTINCT FROM 'false'::jsonb
+                          AND (o.metadata->'pii'->'reviewRequired') IS DISTINCT FROM 'null'::jsonb
+                          AND (n.metadata->'pii'->'reviewRequired') IS DISTINCT FROM 'true'::jsonb
+                        )
+                        OR (
+                          coalesce(o.metadata->'pii'->>'scope', 'none') = 'document'
+                          AND coalesce(n.metadata->'pii'->>'scope', 'none') IS DISTINCT FROM 'document'
+                        )
+                        OR (
+                          coalesce(o.metadata->'pii'->>'scope', 'none') = 'sections'
+                          AND coalesce(n.metadata->'pii'->>'scope', 'none') NOT IN ('sections', 'document')
+                        )
+                        OR (
+                          coalesce(o.metadata->'pii'->>'scope', 'none') = 'pages'
+                          AND coalesce(n.metadata->'pii'->>'scope', 'none') NOT IN ('pages', 'sections', 'document')
+                        )
+                        OR (
+                          coalesce(o.metadata->'pii'->>'scope', 'none') NOT IN ('none', 'pages', 'sections', 'document')
+                          AND coalesce(n.metadata->'pii'->>'scope', 'none') IS DISTINCT FROM coalesce(o.metadata->'pii'->>'scope', 'none')
+                          AND coalesce(n.metadata->'pii'->>'scope', 'none') IS DISTINCT FROM 'document'
+                        )
+                        OR (
+                          jsonb_typeof(o.metadata->'pii'->'withheldPages') = 'array'
+                          AND coalesce(n.metadata->'pii'->>'scope', 'none') IS DISTINCT FROM 'document'
+                          AND (
+                            jsonb_typeof(n.metadata->'pii'->'withheldPages') IS DISTINCT FROM 'array'
+                            OR EXISTS (
+                              SELECT oe.val
+                              FROM jsonb_array_elements(o.metadata->'pii'->'withheldPages') AS oe(val)
+                              EXCEPT
+                              SELECT ne.val
+                              FROM jsonb_array_elements(n.metadata->'pii'->'withheldPages') AS ne(val)
+                            )
+                          )
+                        )
+                        OR (
+                          jsonb_typeof(o.metadata->'pii'->'withheldArtifactUris') = 'array'
+                          AND (
+                            jsonb_typeof(n.metadata->'pii'->'withheldArtifactUris') IS DISTINCT FROM 'array'
+                            OR EXISTS (
+                              SELECT oe.val
+                              FROM jsonb_array_elements(o.metadata->'pii'->'withheldArtifactUris') AS oe(val)
+                              EXCEPT
+                              SELECT ne.val
+                              FROM jsonb_array_elements(n.metadata->'pii'->'withheldArtifactUris') AS ne(val)
+                            )
+                          )
+                        )
+                        OR (
+                          -- Advancing scanComplete/scanPending/scannedPages outside an active scan is
+                          -- permitted ONLY during deferred backfill adoption (`adoptBackfillVersions`)
+                          -- when `o.metadata.pii.scanPending = true` and a same-org `full-index` PII
+                          -- backfill temp document references `o.id` (uses `documents_reused_from_document_id_idx`).
+                          (
+                            (
+                              (n.metadata->'pii'->'scanComplete') IS NOT DISTINCT FROM 'true'::jsonb
+                              AND (o.metadata->'pii'->'scanComplete') IS DISTINCT FROM 'true'::jsonb
+                            )
+                            OR (
+                              (o.metadata->'pii'->'scanPending') IS NOT DISTINCT FROM 'true'::jsonb
+                              AND (n.metadata->'pii'->'scanPending') IS DISTINCT FROM 'true'::jsonb
+                            )
+                            OR (
+                              (n.metadata->'pii'->'scannedPages') IS DISTINCT FROM (o.metadata->'pii'->'scannedPages')
+                            )
+                          )
+                          AND NOT (
+                            coalesce(o.indexing_mode, 'full') <> 'full'
+                            AND (o.metadata->'pii'->'scanPending') IS NOT DISTINCT FROM 'true'::jsonb
+                            AND EXISTS (
+                              SELECT 1
+                              FROM public.documents td
+                              JOIN public.project_runs tr ON tr.id = td.run_id
+                              WHERE td.reused_from_document_id = o.id
+                                AND td.org_id = o.org_id
+                                AND td.superseded_at IS NULL
+                                AND tr.kind = 'full-index'
+                                AND (tr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+                            )
+                          )
+                        )
+                      )
                     )
-                  )
-                  AND NOT (
-                    -- Preserve `figure-resume-runner.ts` (`withholdUris`): monotonic append to
-                    -- `withheldArtifactUris` on an already-withheld completed document.
-                    o.status = 'completed'
-                    AND n.status = 'completed'
-                    AND jsonb_typeof(o.metadata->'pii') = 'object'
-                    AND jsonb_typeof(n.metadata->'pii') = 'object'
-                    AND (
-                      (o.metadata->'pii'->'redacted') IS NOT DISTINCT FROM 'true'::jsonb
-                      OR (o.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
-                      OR coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(o.metadata->'pii'->'withheldPages') = 'array' THEN o.metadata->'pii'->'withheldPages' ELSE '[]'::jsonb END), 0) > 0
-                      OR coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(o.metadata->'pii'->'withheldArtifactUris') = 'array' THEN o.metadata->'pii'->'withheldArtifactUris' ELSE '[]'::jsonb END), 0) > 0
-                    )
-                    AND ((n.metadata->'pii') - 'withheldArtifactUris') IS NOT DISTINCT FROM ((o.metadata->'pii') - 'withheldArtifactUris')
-                    AND jsonb_typeof(n.metadata->'pii'->'withheldArtifactUris') = 'array'
-                    AND NOT EXISTS (
-                      SELECT oe.val
-                      FROM jsonb_array_elements(
-                        CASE WHEN jsonb_typeof(o.metadata->'pii'->'withheldArtifactUris') = 'array'
-                          THEN o.metadata->'pii'->'withheldArtifactUris'
-                          ELSE '[]'::jsonb
-                        END
-                      ) AS oe(val)
-                      EXCEPT
-                      SELECT ne.val
-                      FROM jsonb_array_elements(n.metadata->'pii'->'withheldArtifactUris') AS ne(val)
+                    -- On `full`-mode documents outside an active `pii-detect` stage, ONLY allow either:
+                    -- (a) strictly monotonic withholding during an active run while non-completed, or
+                    -- (b) `figure-resume-runner.ts` (`withholdUris`) monotonic `withheldArtifactUris`
+                    --     append on an already-withheld completed document.
+                    OR (
+                      o.indexing_mode = 'full'
+                      AND NOT (
+                        o.status IS DISTINCT FROM 'completed'
+                        AND n.status IS DISTINCT FROM 'completed'
+                        AND own_run.status IN ('queued', 'processing')
+                      )
+                      AND NOT (
+                        o.status = 'completed'
+                        AND n.status = 'completed'
+                        AND jsonb_typeof(o.metadata->'pii') = 'object'
+                        AND jsonb_typeof(n.metadata->'pii') = 'object'
+                        AND (
+                          (o.metadata->'pii'->'redacted') IS NOT DISTINCT FROM 'true'::jsonb
+                          OR (o.metadata->'pii'->'blocked') IS NOT DISTINCT FROM 'true'::jsonb
+                          OR coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(o.metadata->'pii'->'withheldPages') = 'array' THEN o.metadata->'pii'->'withheldPages' ELSE '[]'::jsonb END), 0) > 0
+                          OR coalesce(jsonb_array_length(CASE WHEN jsonb_typeof(o.metadata->'pii'->'withheldArtifactUris') = 'array' THEN o.metadata->'pii'->'withheldArtifactUris' ELSE '[]'::jsonb END), 0) > 0
+                        )
+                        AND ((n.metadata->'pii') - 'withheldArtifactUris') IS NOT DISTINCT FROM ((o.metadata->'pii') - 'withheldArtifactUris')
+                        AND jsonb_typeof(n.metadata->'pii'->'withheldArtifactUris') = 'array'
+                        AND NOT EXISTS (
+                          SELECT oe.val
+                          FROM jsonb_array_elements(
+                            CASE WHEN jsonb_typeof(o.metadata->'pii'->'withheldArtifactUris') = 'array'
+                              THEN o.metadata->'pii'->'withheldArtifactUris'
+                              ELSE '[]'::jsonb
+                            END
+                          ) AS oe(val)
+                          EXCEPT
+                          SELECT ne.val
+                          FROM jsonb_array_elements(n.metadata->'pii'->'withheldArtifactUris') AS ne(val)
+                        )
+                      )
                     )
                   )
                 )
@@ -6177,7 +6280,15 @@ BEGIN
       RAISE EXCEPTION 'worker role document_summary_trees insert must match owning document org_id, project_id, and run_id'
         USING ERRCODE = '55000';
     END IF;
-    IF NEW.status IS NOT DISTINCT FROM 'ready' THEN
+    -- Permit `INSERT ... ON CONFLICT (document_id) DO UPDATE` publishing `ready` when a row already
+    -- exists (`BEFORE UPDATE` enforces `OLD.status = 'building'`), while rejecting brand-new direct
+    -- `ready` inserts (closes Architect R32 #1 for both HEAD and N-1 `writeSummaryTreeState`).
+    IF NEW.status IS NOT DISTINCT FROM 'ready'
+       AND NOT EXISTS (
+         SELECT 1
+         FROM public.document_summary_trees existing
+         WHERE existing.document_id = NEW.document_id
+       ) THEN
       RAISE EXCEPTION 'worker role cannot insert document_summary_trees directly in ready status'
         USING ERRCODE = '55000';
     END IF;
@@ -6276,6 +6387,34 @@ BEGIN
       RAISE EXCEPTION 'worker role can only transition document_summary_trees to ready from building'
         USING ERRCODE = '55000';
     END IF;
+    -- Freeze live `ready` trees against in-place substantive mutation (`1h`).
+    IF OLD.status IS NOT DISTINCT FROM 'ready'
+       AND NEW.status IS NOT DISTINCT FROM 'ready'
+       AND (
+         NEW.root_node_id IS DISTINCT FROM OLD.root_node_id
+         OR NEW.node_count IS DISTINCT FROM OLD.node_count
+         OR NEW.level_count IS DISTINCT FROM OLD.level_count
+         OR NEW.leaf_count IS DISTINCT FROM OLD.leaf_count
+         OR NEW.built_at IS DISTINCT FROM OLD.built_at
+         OR NEW.embedding_model IS DISTINCT FROM OLD.embedding_model
+         OR NEW.dimension IS DISTINCT FROM OLD.dimension
+         OR NEW.config_hash IS DISTINCT FROM OLD.config_hash
+         OR NEW.error IS DISTINCT FROM OLD.error
+         OR NEW.skip_reason IS DISTINCT FROM OLD.skip_reason
+         OR NEW.build_owner IS DISTINCT FROM OLD.build_owner
+         OR NEW.tree_key_version IS DISTINCT FROM OLD.tree_key_version
+       )
+       AND EXISTS (
+         SELECT 1
+         FROM public.documents d
+         WHERE d.id = OLD.document_id
+           AND d.superseded_at IS NULL
+           AND d.purged_at IS NULL
+           AND d.archived_at IS NULL
+       ) THEN
+      RAISE EXCEPTION 'worker role cannot mutate fields of a live ready document_summary_trees row in place'
+        USING ERRCODE = '55000';
+    END IF;
     IF NEW.build_generation IS NULL
        OR NEW.build_generation < OLD.build_generation
        OR (
@@ -6290,6 +6429,7 @@ BEGIN
         USING ERRCODE = '55000';
     END IF;
     IF (NEW.status IS NOT DISTINCT FROM 'building' AND OLD.status IS DISTINCT FROM 'building')
+       OR (NEW.status IS NOT DISTINCT FROM 'skipped' AND OLD.status IS DISTINCT FROM 'skipped')
        OR NEW.build_generation > OLD.build_generation THEN
       SELECT EXISTS (
         SELECT 1
@@ -6311,13 +6451,97 @@ BEGIN
           AND j.status IN ('queued', 'running')
       ) INTO build_authorized;
       IF NOT coalesce(build_authorized, false) THEN
-        RAISE EXCEPTION 'worker role cannot start a summary tree build without an active owning run or active summary_tree_jobs row'
+        RAISE EXCEPTION 'worker role cannot start a summary tree build or skip transition without an active owning run or active summary_tree_jobs row'
           USING ERRCODE = '55000';
       END IF;
     END IF;
     IF NEW.skip_reason IS NOT DISTINCT FROM 'corrected' AND OLD.skip_reason IS DISTINCT FROM 'corrected' THEN
       RAISE EXCEPTION 'worker role cannot stamp document_summary_trees.skip_reason = corrected'
         USING ERRCODE = '55000';
+    END IF;
+    -- Guard `error = 'rows-removed'` from ANY prior status (closes 1g-1 & 1g-2), while preserving
+    -- cleanup of abandoned `building` or generic unfinished `partial` trees (`summary-tree-purge.test.ts`).
+    IF NEW.error IS NOT DISTINCT FROM 'rows-removed' AND OLD.error IS DISTINCT FROM 'rows-removed' THEN
+      IF NOT (
+        EXISTS (
+          SELECT 1
+          FROM public.storage_cleanup_queue q
+          WHERE q.kind = 'summary_tree_document'
+            AND q.target = OLD.org_id || '|' || OLD.project_id || '|' || OLD.document_id
+            AND (
+              NOT (q.payload ? 'generation')
+              OR jsonb_typeof(q.payload->'generation') <> 'number'
+              OR (q.payload->>'generation') !~ '^[0-9]{1,18}$'
+              OR (q.payload->>'generation')::bigint >= OLD.build_generation
+              OR (
+                OLD.status IS NOT DISTINCT FROM 'building'
+                AND OLD.updated_at <= now() - interval '10 minutes'
+              )
+              OR (
+                OLD.status IS NOT DISTINCT FROM 'partial'
+                AND coalesce(OLD.error, '') NOT IN ('leaf-vectors-unusable', 'embedding-space-mismatch', 'node-cap')
+              )
+            )
+        )
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.documents d
+          WHERE d.id = OLD.document_id
+            AND d.superseded_at IS NULL
+            AND d.purged_at IS NULL
+            AND d.archived_at IS NULL
+        )
+      ) THEN
+        RAISE EXCEPTION 'worker role cannot stamp document_summary_trees.error = rows-removed without a qualifying summary_tree_document cleanup row'
+          USING ERRCODE = '55000';
+      END IF;
+    END IF;
+    -- Protect pre-build `partial` (`leaf-vectors-unusable`, `embedding-space-mismatch`, `node-cap`)
+    -- from unauthorized error clearing/rewriting into generic `partial` on an idle run.
+    IF OLD.status IS NOT DISTINCT FROM 'partial'
+       AND coalesce(OLD.error, '') IN ('leaf-vectors-unusable', 'embedding-space-mismatch', 'node-cap')
+       AND (NEW.status IS DISTINCT FROM OLD.status OR NEW.error IS DISTINCT FROM OLD.error) THEN
+      IF NOT (
+        NEW.status IS NOT DISTINCT FROM 'building'
+        OR NEW.status IS NOT DISTINCT FROM 'skipped'
+        OR NEW.error IS NOT DISTINCT FROM 'pii-withheld'
+        OR NEW.error IS NOT DISTINCT FROM 'rows-removed'
+        OR (
+          NEW.status IS NOT DISTINCT FROM 'partial'
+          AND coalesce(NEW.error, '') IN ('leaf-vectors-unusable', 'embedding-space-mismatch', 'node-cap')
+          AND (
+            EXISTS (
+              SELECT 1
+              FROM public.documents d
+              JOIN public.project_runs pr
+                ON pr.id = d.run_id
+               AND pr.org_id = OLD.org_id
+               AND pr.project_id = OLD.project_id
+              WHERE d.id = OLD.document_id
+                AND pr.status IN ('queued', 'processing')
+            )
+            OR EXISTS (
+              SELECT 1
+              FROM public.summary_tree_jobs j
+              WHERE j.project_id = OLD.project_id
+                AND j.org_id = OLD.org_id
+                AND j.status IN ('queued', 'running', 'blocked')
+                AND j.status IN ('queued', 'running')
+            )
+          )
+        )
+        OR NOT EXISTS (
+          SELECT 1
+          FROM public.documents d
+          WHERE d.id = OLD.document_id
+            AND d.superseded_at IS NULL
+            AND d.purged_at IS NULL
+            AND d.archived_at IS NULL
+        )
+      ) THEN
+        RAISE EXCEPTION 'worker role cannot clear or rewrite a pre-build partial document_summary_trees row without an authorized rebuild, PII withdrawal, or cleanup'
+          USING ERRCODE = '55000';
+      END IF;
     END IF;
     IF NEW.error IS NOT DISTINCT FROM 'pii-withheld' AND OLD.error IS DISTINCT FROM 'pii-withheld' THEN
       SELECT EXISTS (
@@ -6548,6 +6772,16 @@ BEGIN
             OR jsonb_typeof(q.payload->'generation') <> 'number'
             OR (q.payload->>'generation') !~ '^[0-9]{1,18}$'
             OR (q.payload->>'generation')::bigint >= t.build_generation
+            -- Older cleanup rows still legitimately remove leftover nodes of unfinished generic
+            -- `partial`, `skipped`, or `pending` trees (HEAD & N-1 `removeDocumentSummaryTree`),
+            -- while keeping `ready` and the 3 pre-build `partial` states protected (Architect R32 #2).
+            OR (
+              t.status IS DISTINCT FROM 'ready'
+              AND NOT (
+                t.status IS NOT DISTINCT FROM 'partial'
+                AND coalesce(t.error, '') IN ('leaf-vectors-unusable', 'embedding-space-mismatch', 'node-cap')
+              )
+            )
           )
       )
       AND d.superseded_at IS NULL
@@ -6619,16 +6853,47 @@ BEGIN
      OR NEW.project_id IS DISTINCT FROM OLD.project_id
      OR NEW.user_id IS DISTINCT FROM OLD.user_id
      OR NEW.max_cost_cents IS DISTINCT FROM OLD.max_cost_cents
+     OR NEW.documents_total IS DISTINCT FROM OLD.documents_total
+     OR NEW.estimate IS DISTINCT FROM OLD.estimate
      OR NEW.created_at IS DISTINCT FROM OLD.created_at
-     OR (OLD.cancel_requested_at IS NOT NULL AND NEW.cancel_requested_at IS DISTINCT FROM OLD.cancel_requested_at) THEN
-    RAISE EXCEPTION 'worker role cannot mutate summary_tree_jobs identity, scope, budget cap, or cancellation'
+     OR NEW.cancel_requested_at IS DISTINCT FROM OLD.cancel_requested_at THEN
+    RAISE EXCEPTION 'worker role cannot mutate summary_tree_jobs identity, scope, budget cap, estimate, or cancellation'
       USING ERRCODE = '55000';
   END IF;
 
-  IF coalesce(OLD.status, '') NOT IN ('queued', 'running', 'blocked')
-     AND NEW.status IS DISTINCT FROM OLD.status THEN
-    RAISE EXCEPTION 'worker role cannot revive terminal summary_tree_jobs'
+  IF NEW.cost_cents < OLD.cost_cents
+     OR NEW.input_tokens < OLD.input_tokens
+     OR NEW.output_tokens < OLD.output_tokens
+     OR NEW.model_calls < OLD.model_calls
+     OR NEW.documents_ready < OLD.documents_ready
+     OR NEW.documents_skipped < OLD.documents_skipped
+     OR NEW.documents_partial < OLD.documents_partial
+     OR NEW.nodes_built < OLD.nodes_built THEN
+    RAISE EXCEPTION 'worker role cannot decrement monotonic summary_tree_jobs spend or progress counters'
       USING ERRCODE = '55000';
+  END IF;
+
+  IF coalesce(OLD.status, '') NOT IN ('queued', 'running', 'blocked') THEN
+    -- Once terminal, only late settlement of an already-reserved outstanding call is permitted.
+    IF NOT (
+      OLD.outstanding_calls > 0
+      AND NEW.outstanding_calls < OLD.outstanding_calls
+      AND NEW.status IS NOT DISTINCT FROM OLD.status
+      AND NEW.error IS NOT DISTINCT FROM OLD.error
+      AND NEW.documents_ready IS NOT DISTINCT FROM OLD.documents_ready
+      AND NEW.documents_skipped IS NOT DISTINCT FROM OLD.documents_skipped
+      AND NEW.documents_partial IS NOT DISTINCT FROM OLD.documents_partial
+      AND NEW.nodes_built IS NOT DISTINCT FROM OLD.nodes_built
+      AND NEW.cursor IS NOT DISTINCT FROM OLD.cursor
+      AND NEW.blocked_reason IS NOT DISTINCT FROM OLD.blocked_reason
+      AND NEW.resume_after IS NOT DISTINCT FROM OLD.resume_after
+      AND NEW.finished_at IS NOT DISTINCT FROM OLD.finished_at
+      AND NEW.lease_owner IS NOT DISTINCT FROM OLD.lease_owner
+      AND NEW.lease_expires_at IS NOT DISTINCT FROM OLD.lease_expires_at
+    ) THEN
+      RAISE EXCEPTION 'worker role cannot mutate terminal summary_tree_jobs outside outstanding-call settlement'
+        USING ERRCODE = '55000';
+    END IF;
   END IF;
 
   RETURN NEW;

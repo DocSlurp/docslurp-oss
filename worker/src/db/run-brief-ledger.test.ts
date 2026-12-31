@@ -36,7 +36,12 @@ import {
   purgeSupersededDocuments,
 } from "./superseded-purge.js";
 import { recordDeferredPiiMatch } from "../lib/pii-deferred-outcome.js";
-import { enqueueSummaryTreeCleanup, watchSummaryTreeArtifact, withdrawSummaryTreeForPii } from "../summary-tree/state-store.js";
+import {
+  enqueueSummaryTreeCleanup,
+  watchSummaryTreeArtifact,
+  withdrawSummaryTreeForPii,
+  writeSummaryTreeState,
+} from "../summary-tree/state-store.js";
 import { applyMigration, createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
 
@@ -4707,16 +4712,17 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, metadata)
       values
-        ('d27_pii_blk', 'o2', 'u2', 'p2', 'r27_pii_act', 'blk.pdf', 'application/pdf', 'u2/r27_pii_act/raw/blk.pdf', 'pii_blocked', 1, '{}'::jsonb),
+        ('d27_pii_blk', 'o2', 'u2', 'p2', 'r27_pii_act', 'blk.pdf', 'application/pdf', 'u2/r27_pii_act/raw/blk.pdf', 'pii_blocked', 1, '{"pii":{"blocked":true}}'::jsonb),
         ('d27_pii_proc', 'o2', 'u2', 'p2', 'r27_pii_act', 'proc.pdf', 'application/pdf', 'u2/r27_pii_act/raw/proc.pdf', 'processing', 1, '{}'::jsonb),
-        ('d28-rescan', 'o2', 'u2', 'p2', 'r27_pii_act', 'rescan.pdf', 'application/pdf', 'u2/r27_pii_act/raw/rescan.pdf', 'processing', 1, '{}'::jsonb),
+        ('d28-rescan', 'o2', 'u2', 'p2', 'r27_pii_act', 'rescan.pdf', 'application/pdf', 'u2/r27_pii_act/raw/rescan.pdf', 'processing', 1, '{"pii":{"redacted":true}}'::jsonb),
         ('d29-fp-comp', 'o2', 'u2', 'p2', 'r27_pii_act', 'fp.pdf', 'application/pdf', 'u2/r27_pii_act/raw/fp.pdf', 'completed', 1, '{}'::jsonb),
         ('d29-ord-comp', 'o2', 'u2', 'p2', 'r27_pii_act', 'ord.pdf', 'application/pdf', 'u2/r27_pii_act/raw/ord.pdf', 'completed', 1, '{}'::jsonb),
         ('d28-0169', 'o2', 'u2', 'p2', 'r27_pii_act', 'legacy0169.pdf', 'application/pdf', 'u2/r27_pii_act/raw/legacy0169.pdf', 'completed', 1, '{}'::jsonb),
         ('d32-nopii-proc', 'o1', 'u1', 'p1', 'r32_nopii_act', 'np.pdf', 'application/pdf', 'u1/r32_nopii_act/raw/np.pdf', 'processing', 1, '{}'::jsonb),
         ('d32-nopii-preseed', 'o1', 'u1', 'p1', 'r32_nopii_act', 'np2.pdf', 'application/pdf', 'u1/r32_nopii_act/raw/np2.pdf', 'processing', 1, '{"pii":{"redacted":true}}'::jsonb),
         ('d32-pii-red-full', 'o2', 'u2', 'p2', 'r32_pii_done', 'redf.pdf', 'application/pdf', 'u2/r32_pii_done/raw/redf.pdf', 'completed', 1, '{"pii":{"redacted":true,"withheldArtifactUris":["u2/r32_pii_done/pages/1.png"]}}'::jsonb),
-        ('d32-pii-act-strip', 'o2', 'u2', 'p2', 'r27_pii_act', 'strip.pdf', 'application/pdf', 'u2/r27_pii_act/raw/strip.pdf', 'completed', 1, '{"pii":{"redacted":true}}'::jsonb)
+        ('d32-pii-act-strip', 'o2', 'u2', 'p2', 'r27_pii_act', 'strip.pdf', 'application/pdf', 'u2/r27_pii_act/raw/strip.pdf', 'completed', 1, '{"pii":{"redacted":true}}'::jsonb),
+        ('d33-postscan-pii', 'o2', 'u2', 'p2', 'r27_pii_act', 'postscan.pdf', 'application/pdf', 'u2/r27_pii_act/raw/postscan.pdf', 'processing', 1, '{"pii":{"redacted":true}}'::jsonb)
     `;
     await sql`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, indexing_mode, page_count, metadata)
@@ -4735,7 +4741,8 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         ('r27_pii_act', 'd29-ord-comp', 'pii-detect', 'completed', 1, 'tok-ord-1', '{}'::jsonb),
         ('r27_pii_act', 'd29-ord-comp', 'extract-markdown', 'processing', 1, 'tok-ext-1', '{}'::jsonb),
         ('r27_pii_act', 'd28-0169', 'pii-detect', 'processing', 1, 'tok-0169-1', '{}'::jsonb),
-        ('r27_pii_act', 'd32-pii-act-strip', 'pii-detect', 'processing', 1, 'tok-strip-1', '{"firstPass":{"markdown":"v1","markdownSha256":"abc"}}'::jsonb)
+        ('r27_pii_act', 'd32-pii-act-strip', 'pii-detect', 'processing', 1, 'tok-strip-1', '{"firstPass":{"markdown":"v1","markdownSha256":"abc"}}'::jsonb),
+        ('r27_pii_act', 'd33-postscan-pii', 'pii-detect', 'completed', 1, 'tok-postscan-1', '{}'::jsonb)
     `;
     await sql`
       insert into summary_tree_jobs (id, org_id, project_id, user_id, status, max_cost_cents)
@@ -5211,35 +5218,156 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           update documents set status = 'completed' where id = 'd32-nopii-preseed'
         `),
       ).rejects.toMatchObject({ code: "55000" });
+      // * Adversarial R32 BLOCKER 1 (R32-ADV-1: 3d-1/3d-2/3e-1/3e-2/3f):
+      //   - Completed visual/map doc cannot weaken PII withholding via JSON replacement:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents
+          set metadata = '{"pii":{"redacted":false,"blocked":false,"scope":"none","scanComplete":true,"withheldArtifactUris":[]}}'::jsonb
+          where id = 'd32-pii-red-map'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      //   - Strictly monotonic withholding addition on completed visual doc still succeeds:
+      await tx.savepoint(async (sp) => {
+        await sp`
+          update documents
+          set metadata = '{"pii":{"redacted":true,"scope":"pages","withheldPages":[1,2],"withheldArtifactUris":["u2/r32_pii_done/pages/2.png"]}}'::jsonb
+          where id = 'd32-pii-red-map'
+        `;
+      });
+      //   - Completed pii-detect stage on active PII full-mode doc (d33-postscan-pii) cannot strip metadata.pii
+      //     during processing -> processing (3e-2) or processing -> completed (3e-1):
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set metadata = metadata - 'pii' where id = 'd33-postscan-pii'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update documents set status = 'completed', metadata = metadata - 'pii' where id = 'd33-postscan-pii'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      //   - pii_blocked doc (d27_pii_blk) cannot strip or rewrite metadata.pii outside active pii-detect stage (3f):
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = metadata - 'pii' where id = 'd27_pii_blk'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * Adversarial R32 BLOCKER 2 (1h): Live ready -> ready in-place substantive corruption is refused:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_summary_trees
+          set root_node_id = null, node_count = 0, error = 'corrupted', build_owner = 'evil'
+          where document_id = 'd_done'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // * Adversarial R32 BLOCKER 3 (2b-1/2b-2): summary_tree_jobs cost_cents decrement & cancel_requested_at stamp refused:
+      await tx.savepoint(async (sp) => {
+        await sp`update summary_tree_jobs set cost_cents = 450 where id = 'stj32-o2'`;
+        await expect(
+          sp.savepoint((sp2) => sp2`update summary_tree_jobs set cost_cents = 0 where id = 'stj32-o2'`),
+        ).rejects.toMatchObject({ code: "55000" });
+        await expect(
+          sp.savepoint((sp2) => sp2`update summary_tree_jobs set cancel_requested_at = now() where id = 'stj32-o2'`),
+        ).rejects.toMatchObject({ code: "55000" });
+      });
+      // * Architect R32 #1: Real writeSummaryTreeState upsert (INSERT ... ON CONFLICT DO UPDATE) publishes
+      //   ready -> partial -> building -> ready under docslurp_worker on an active run, while rejecting direct
+      //   brand-new ready inserts and stale expectOwner:
+      await tx.savepoint(async (sp) => {
+        await writeSummaryTreeState(sp as unknown as postgres.Sql, {
+          scope: { orgId: "o2", projectId: "p2" },
+          documentId: "d29-ord-comp",
+          runId: "r27_pii_act",
+          status: "partial",
+          error: "node-cap",
+        });
+        await writeSummaryTreeState(sp as unknown as postgres.Sql, {
+          scope: { orgId: "o2", projectId: "p2" },
+          documentId: "d29-ord-comp",
+          runId: "r27_pii_act",
+          status: "building",
+          buildOwner: "run:r27_pii_act#r33",
+        });
+        await expect(
+          sp.savepoint((sp2) =>
+            writeSummaryTreeState(sp2 as unknown as postgres.Sql, {
+              scope: { orgId: "o2", projectId: "p2" },
+              documentId: "d29-ord-comp",
+              runId: "r27_pii_act",
+              status: "ready",
+              expectOwner: "run:r27_pii_act#wrong",
+            }),
+          ),
+        ).rejects.toThrow();
+        await writeSummaryTreeState(sp as unknown as postgres.Sql, {
+          scope: { orgId: "o2", projectId: "p2" },
+          documentId: "d29-ord-comp",
+          runId: "r27_pii_act",
+          status: "ready",
+          expectOwner: "run:r27_pii_act#r33",
+        });
+        // Brand-new direct ready INSERT on a document with no tree row is still refused (55000):
+        await expect(
+          sp.savepoint((sp2) => sp2`
+            insert into document_summary_trees (document_id, org_id, project_id, run_id, status, build_generation)
+            values ('d32-nopii-proc', 'o1', 'p1', 'r32_nopii_act', 'ready', 1)
+          `),
+        ).rejects.toMatchObject({ code: "55000" });
+      });
     });
-    // Also verify pre-build ready -> partial succeeds under docslurp_worker on a completed run WITH an active
-    // summary_tree_jobs row (backfill-job.ts), while node DELETE remains blocked (3H-1a), and once the job
-    // completes, partial -> building is blocked (3H-1b):
+    // Also verify pre-build ready -> partial -> building -> ready via real writeSummaryTreeState under
+    // docslurp_worker on a completed run WITH an active summary_tree_jobs row (backfill-job.ts), while
+    // node DELETE remains blocked (3H-1a), and once the job completes:
+    // - partial -> building (3H-1b), partial(node-cap) -> partial(rows-removed) (1g-1/1g-2),
+    //   partial(node-cap) -> partial(null), partial(node-cap) -> skipped (1g-3), and terminal job tampering (2b-3)
+    //   are all refused (55000)!
     await sql`
-      insert into summary_tree_jobs (id, org_id, project_id, user_id, status, max_cost_cents)
-      values ('stj32-o1', 'o1', 'p1', 'u1', 'running', 500)
+      insert into summary_tree_jobs (id, org_id, project_id, user_id, status, max_cost_cents, outstanding_calls)
+      values ('stj32-o1', 'o1', 'p1', 'u1', 'running', 500, 1)
     `;
     await sql.begin(async (tx) => {
       await tx`set local role docslurp_worker`;
       for (const preBuildReason of ["leaf-vectors-unusable", "embedding-space-mismatch", "node-cap"]) {
         await tx.savepoint(async (sp) => {
-          await sp`
-            update document_summary_trees
-            set status = 'partial', error = ${preBuildReason}, build_owner = null, built_at = null, root_node_id = null
-            where document_id = 'd_done'
-          `;
+          await writeSummaryTreeState(sp as unknown as postgres.Sql, {
+            scope: { orgId: "o1", projectId: "p1" },
+            documentId: "d_done",
+            runId: "r_done",
+            status: "partial",
+            error: preBuildReason,
+          });
           await expect(
             sp.savepoint((sp2) => sp2`delete from document_summary_tree_nodes where document_id = 'd_done'`),
           ).rejects.toMatchObject({ code: "55000" });
+          await writeSummaryTreeState(sp as unknown as postgres.Sql, {
+            scope: { orgId: "o1", projectId: "p1" },
+            documentId: "d_done",
+            runId: "r_done",
+            status: "building",
+            buildOwner: "job:stj32-o1#r33",
+          });
+          await writeSummaryTreeState(sp as unknown as postgres.Sql, {
+            scope: { orgId: "o1", projectId: "p1" },
+            documentId: "d_done",
+            runId: "r_done",
+            status: "ready",
+            expectOwner: "job:stj32-o1#r33",
+          });
         });
       }
-      // Leave d_done partial(node-cap) and finish the job, then prove partial -> building is refused (3H-1b):
-      await tx`
-        update document_summary_trees
-        set status = 'partial', error = 'node-cap', build_owner = null, built_at = null, root_node_id = null
-        where document_id = 'd_done'
-      `;
+      // Leave d_done partial(node-cap) and finish the job, then prove all 1g/2b-3/3H-1b chains are refused:
+      await writeSummaryTreeState(tx as unknown as postgres.Sql, {
+        scope: { orgId: "o1", projectId: "p1" },
+        documentId: "d_done",
+        runId: "r_done",
+        status: "partial",
+        error: "node-cap",
+      });
       await tx`update summary_tree_jobs set status = 'completed', finished_at = now() where id = 'stj32-o1'`;
+      // Late outstanding-call settlement on terminal job succeeds, then further terminal mutations are refused (2b-3):
+      await tx`update summary_tree_jobs set outstanding_calls = 0, cost_cents = cost_cents + 5 where id = 'stj32-o1'`;
+      await expect(
+        tx.savepoint((sp) => sp`update summary_tree_jobs set documents_ready = 999, error = 'tampered' where id = 'stj32-o1'`),
+      ).rejects.toMatchObject({ code: "55000" });
       await expect(
         tx.savepoint((sp) => sp`
           update document_summary_trees
@@ -5247,8 +5375,61 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           where document_id = 'd_done'
         `),
       ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_summary_trees set error = 'rows-removed' where document_id = 'd_done'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_summary_trees set error = null where document_id = 'd_done'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_summary_trees set status = 'skipped', skip_reason = 'short' where document_id = 'd_done'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
     });
-    await sql`update document_summary_trees set status = 'ready', error = null where document_id = 'd_done'`;
+    // Architect R32 #2: Older generation (0 < build_generation 1) summary_tree_document queue entry
+    // CAN delete leftover nodes of unfinished generic partial (error IS NULL), skipped (short),
+    // and stale abandoned building trees under docslurp_worker!
+    await sql`
+      update document_summary_trees
+      set status = 'partial', error = null, build_generation = 2
+      where document_id = 'd_done'
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Queue entry for o1|p1|d_done has generation = 1 (< build_generation = 2): generic partial node DELETE succeeds!
+      await tx.savepoint(async (sp) => {
+        await sp`delete from document_summary_tree_nodes where document_id = 'd_done'`;
+      });
+    });
+    await sql`
+      update document_summary_trees
+      set status = 'skipped', skip_reason = 'short', error = null, build_generation = 2
+      where document_id = 'd_done'
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx.savepoint(async (sp) => {
+        await sp`delete from document_summary_tree_nodes where document_id = 'd_done'`;
+      });
+    });
+    await sql`
+      update document_summary_trees
+      set status = 'building', skip_reason = null, error = null, build_generation = 2, updated_at = now() - interval '1 hour'
+      where document_id = 'd_done'
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx.savepoint(async (sp) => {
+        await sp`update document_summary_trees set status = 'partial', error = 'rows-removed' where document_id = 'd_done'`;
+        await sp`delete from document_summary_tree_nodes where document_id = 'd_done'`;
+      });
+    });
+    await sql`update document_summary_trees set status = 'ready', skip_reason = null, error = null, build_generation = 2 where document_id = 'd_done'`;
     await sql`delete from summary_tree_jobs where id in ('stj32-o1', 'stj32-o2')`;
     // Adversarial R28 BLOCKER 3 (3B + 3D): null generation & null spaces on pre-existing owner-seeded row
     // strip generation (staying unconditional) and do not crash with 22023 scalar error on worker UPDATE!
@@ -5277,9 +5458,9 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`delete from storage_cleanup_queue where target in ('o1|p1|d_done', 'o2|p2|d27_nogen', 'o2|p2|d28-0169', 'o2|p2|d29-nullgen')`;
     await sql`delete from document_summary_tree_nodes where id = 'n31-done'`;
     await sql`delete from document_summary_trees where document_id in ('d_done', 'd28-0169', 'd29-ord-comp')`;
-    await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169', 'd32-nopii-proc', 'd32-nopii-preseed', 'd32-pii-red-full', 'd32-pii-red-map', 'd32-pii-act-strip')`;
+    await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169', 'd32-nopii-proc', 'd32-nopii-preseed', 'd32-pii-red-full', 'd32-pii-red-map', 'd32-pii-act-strip', 'd33-postscan-pii')`;
     await sql`delete from project_runs where id in ('r27_comp', 'r27_n1_comp', 'r27_pii_act', 'r32_nopii_act', 'r32_pii_done')`;
-    await sql`delete from document_cleanup_queue where document_id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169', 'd32-nopii-proc', 'd32-nopii-preseed', 'd32-pii-red-full', 'd32-pii-red-map', 'd32-pii-act-strip')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169', 'd32-nopii-proc', 'd32-nopii-preseed', 'd32-pii-red-full', 'd32-pii-red-map', 'd32-pii-act-strip', 'd33-postscan-pii')`;
     await sql`delete from storage_cleanup_queue where target in ('u1/r27_comp/', 'u1/r27_n1_comp/', 'u2/r27_pii_act/', 'u1/r32_nopii_act/', 'u2/r32_pii_done/')`;
   }, 60_000);
 
