@@ -3,6 +3,8 @@ export type DbRoles = { owner: string; app: string; worker: string; backup: stri
 export type WorkerTableSpec = {
   /** Installed only with optional spatial migrations. */
   optional?: boolean;
+  /** Whether to auto-grant serial/identity sequences owned by this table when INSERT is granted (default true). */
+  grantSequences?: boolean;
   privileges: readonly string[];
   columns?: Readonly<Record<string, readonly string[]>>;
   evidence: string;
@@ -22,6 +24,8 @@ export declare function roleGrantStatements(options: {
   migrationsTable?: boolean;
   migrationLedger?: boolean;
   nativeSchema?: boolean;
+  /** Optional table -> column names map used to drop grants for columns not yet present. */
+  columns?: Readonly<Record<string, readonly string[]>> | null;
   /** write_run_artifacts and the two reference triggers exist (20261217T2101). */
   artifactRefWriters?: boolean;
 }): string[];

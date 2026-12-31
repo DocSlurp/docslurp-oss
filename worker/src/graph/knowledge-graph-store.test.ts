@@ -138,7 +138,7 @@ describe("project knowledge graph persistence", () => {
     const text = "Copper Works supplies Silver Labs.";
     await seedDocument("source", text);
     await seedDocument("copy", text);
-    const artifactUri = "s3://test/old-run/embeddings/source.json";
+    const artifactUri = "s3://test/u1/run-source/embeddings/source.json";
     await sql`update project_runs set artifacts = ${sql.json({ "source:embeddings": artifactUri })} where id = 'run-source'`;
     await sql`update documents set reused_from_document_id = 'source' where id = 'copy'`;
     await sql`delete from document_chunks where document_id = 'copy'`;
