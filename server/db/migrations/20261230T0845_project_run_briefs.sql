@@ -643,12 +643,12 @@ BEGIN
     WHERE c.oid = 'public.project_runs'::regclass;
 
     IF NOT coalesce(is_table_owner, false) THEN
-      -- On any previously-committed terminal run (`OLD.xmin <> current xid`), clear any stale
-      -- `lease_expires_at` on worker updates so a committed run can never masquerade as an
-      -- in-transaction Release N-1 `completeRun` transition.
+      -- On any terminal run (`OLD.status IN ('completed', 'failed')`), unconditionally clear
+      -- `NEW.lease_expires_at` on worker updates so a previously-committed terminal run can never
+      -- be rewritten in two statements (`xmin` refresh + lease restore) to masquerade as an
+      -- in-transaction Release N-1 `completeRun` (`processing -> completed`) transition.
       IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
          AND OLD.status IN ('completed', 'failed')
-         AND OLD.xmin::text <> pg_current_xact_id()::text
          AND NEW.lease_expires_at IS NOT NULL THEN
         NEW.lease_expires_at := NULL;
       END IF;
@@ -941,7 +941,8 @@ BEGIN
       END IF;
     END IF;
     IF TG_RELID = 'public.document_run_stage_states'::regclass THEN
-      IF NEW.document_id IS DISTINCT FROM OLD.document_id THEN
+      IF NEW.document_id IS DISTINCT FROM OLD.document_id
+         OR NEW.stage_name IS DISTINCT FROM OLD.stage_name THEN
         IF is_table_owner IS NULL THEN
           SELECT current_user = r.rolname
             INTO is_table_owner
@@ -950,7 +951,7 @@ BEGIN
           WHERE c.oid = TG_RELID;
         END IF;
         IF NOT coalesce(is_table_owner, false) THEN
-          RAISE EXCEPTION 'runtime role cannot reassign document_run_stage_states.document_id'
+          RAISE EXCEPTION 'runtime role cannot reassign document_run_stage_states.document_id or stage_name'
             USING ERRCODE = '55000';
         END IF;
       END IF;
@@ -1895,6 +1896,7 @@ DECLARE
   seg2_is_verified boolean;
   non_prefix_verified boolean;
   old_roots_is_array boolean;
+  old_spaces_is_array boolean;
   roots_valid boolean;
   new_gen bigint;
   old_gen bigint;
@@ -1922,15 +1924,20 @@ BEGIN
       NEW.payload := jsonb_set(NEW.payload, '{artifactRoots}', OLD.payload->'artifactRoots');
     END IF;
 
-    -- Preserve unconditional erasure semantics on legacy 0169 generation-less `summary_tree_document` rows:
+    -- Preserve unconditional erasure semantics on legacy 0169 / null-generation `summary_tree_document` rows:
     -- both current and Release N-1 `enqueueSummaryTreeCleanup` ON CONFLICT writers emit `generation`;
-    -- stripping `generation` keeps the row unconditional so neither PII withdrawal nor N-1 merges abort,
-    -- and no caller can convert an unconditional cleanup row into a generation-gated row.
+    -- stripping `generation` whenever `OLD` lacks a valid non-negative integer `generation` keeps the row
+    -- unconditional so neither PII withdrawal nor N-1 merges abort, and no caller can convert an
+    -- unconditional or null-generation cleanup row into a generation-gated row.
     IF TG_OP = 'UPDATE'
        AND OLD.kind = 'summary_tree_document'
        AND NEW.kind = 'summary_tree_document'
        AND OLD.payload->'artifactWatch' IS DISTINCT FROM 'true'::jsonb
-       AND NOT (OLD.payload ? 'generation')
+       AND (
+         NOT (OLD.payload ? 'generation')
+         OR jsonb_typeof(OLD.payload->'generation') <> 'number'
+         OR (OLD.payload->>'generation') !~ '^[0-9]{1,18}$'
+       )
        AND (NEW.payload ? 'generation') THEN
       NEW.payload := NEW.payload - 'generation';
     END IF;
@@ -1957,15 +1964,73 @@ BEGIN
           RAISE EXCEPTION 'worker role cannot directly enqueue % cleanup rows', NEW.kind
             USING ERRCODE = '55000';
         END IF;
-        -- Match legitimate producer windows per kind while keeping all worker inserts strictly bounded
-        -- using JSONB type-preserving `->` comparisons (distinguishing boolean `true` from string `"true"`):
-        -- * summary_tree_document artifactWatch tombstones: 1 day (+5m skew),
+        -- Match legitimate producer windows and target/generation invariants per kind while keeping
+        -- all worker inserts strictly bounded using JSONB type-preserving `->` comparisons:
+        -- * summary_tree_document artifactWatch tombstones: exact `org|project|doc|artifact-watch` target, 1 day (+5m skew),
+        -- * summary_tree_document cleanup rows: exact `org|project|doc` target, 15m grace, valid integer `generation`
+        --   bounded by `build_generation` and never targeting a live non-withdrawn `ready` summary tree,
         -- * doppler_folder superseded-run grace: 1 hour (+5m skew),
-        -- * all other worker-enqueued kinds (summary_tree_document cleanup, vector_rows): 15 minutes.
-        IF NEW.kind = 'summary_tree_document' AND NEW.payload->'artifactWatch' = 'true'::jsonb THEN
-          IF NEW.not_before > now() + interval '1 day' + interval '5 minutes' THEN
-            RAISE EXCEPTION 'worker role summary_tree_document watch not_before exceeds maximum window'
+        -- * all other worker-enqueued kinds (vector_rows): 15 minutes.
+        IF NEW.kind = 'summary_tree_document' THEN
+          IF jsonb_typeof(NEW.payload->'projectId') <> 'string'
+             OR length(btrim(NEW.payload->>'projectId')) = 0
+             OR jsonb_typeof(NEW.payload->'documentId') <> 'string'
+             OR length(btrim(NEW.payload->>'documentId')) = 0
+             OR jsonb_typeof(coalesce(NEW.payload->'artifactRoots', '[]'::jsonb)) <> 'array'
+             OR jsonb_typeof(coalesce(NEW.payload->'spaces', '[]'::jsonb)) <> 'array' THEN
+            RAISE EXCEPTION 'worker role summary_tree_document insert requires valid projectId, documentId, artifactRoots, and spaces'
               USING ERRCODE = '55000';
+          END IF;
+          IF NEW.payload->'artifactWatch' = 'true'::jsonb THEN
+            IF NEW.target IS DISTINCT FROM (NEW.org_id || '|' || (NEW.payload->>'projectId') || '|' || (NEW.payload->>'documentId') || '|artifact-watch') THEN
+              RAISE EXCEPTION 'worker role summary_tree_document artifactWatch target must match org|project|document|artifact-watch'
+                USING ERRCODE = '55000';
+            END IF;
+            IF NEW.not_before > now() + interval '1 day' + interval '5 minutes' THEN
+              RAISE EXCEPTION 'worker role summary_tree_document watch not_before exceeds maximum window'
+                USING ERRCODE = '55000';
+            END IF;
+          ELSE
+            IF (NEW.payload ? 'artifactWatch' AND NEW.payload->'artifactWatch' IS DISTINCT FROM 'false'::jsonb)
+               OR NEW.target IS DISTINCT FROM (NEW.org_id || '|' || (NEW.payload->>'projectId') || '|' || (NEW.payload->>'documentId')) THEN
+              RAISE EXCEPTION 'worker role summary_tree_document cleanup target must match org|project|document'
+                USING ERRCODE = '55000';
+            END IF;
+            IF NEW.not_before > now() + interval '15 minutes' THEN
+              RAISE EXCEPTION 'worker role storage_cleanup_queue insert not_before exceeds maximum grace window'
+                USING ERRCODE = '55000';
+            END IF;
+            IF NOT (NEW.payload ? 'generation')
+               OR jsonb_typeof(NEW.payload->'generation') <> 'number'
+               OR (NEW.payload->>'generation') !~ '^[0-9]{1,18}$' THEN
+              RAISE EXCEPTION 'worker role summary_tree_document cleanup insert requires non-negative integer generation'
+                USING ERRCODE = '55000';
+            END IF;
+            new_gen := (NEW.payload->>'generation')::bigint;
+            IF new_gen > coalesce((
+                 SELECT t.build_generation
+                 FROM public.document_summary_trees t
+                 WHERE t.document_id = NEW.payload->>'documentId'
+                   AND t.org_id = NEW.org_id
+                   AND t.project_id = NEW.payload->>'projectId'
+               ), 0)
+               OR EXISTS (
+                 SELECT 1
+                 FROM public.document_summary_trees t
+                 JOIN public.documents d ON d.id = t.document_id
+                 WHERE t.document_id = NEW.payload->>'documentId'
+                   AND t.org_id = NEW.org_id
+                   AND t.project_id = NEW.payload->>'projectId'
+                   AND t.status = 'ready'
+                   AND d.superseded_at IS NULL
+                   AND d.purged_at IS NULL
+                   AND d.archived_at IS NULL
+                   AND (d.metadata->'pii'->'blocked') IS DISTINCT FROM 'true'::jsonb
+                   AND (d.metadata->'pii'->'redacted') IS DISTINCT FROM 'true'::jsonb
+               ) THEN
+              RAISE EXCEPTION 'worker role cannot insert summary_tree_document cleanup targeting a live ready tree or future generation'
+                USING ERRCODE = '55000';
+            END IF;
           END IF;
         ELSIF NEW.kind = 'doppler_folder' THEN
           IF NEW.not_before > now() + interval '1 hour' + interval '5 minutes' THEN
@@ -2036,6 +2101,7 @@ BEGIN
           END IF;
 
           old_roots_is_array := jsonb_typeof(coalesce(OLD.payload->'artifactRoots', '[]'::jsonb)) = 'array';
+          old_spaces_is_array := jsonb_typeof(coalesce(OLD.payload->'spaces', '[]'::jsonb)) = 'array';
           -- Linear O(M + N) HashSetOp `EXCEPT` membership checks (replaces quadratic JSONB `@>`).
           IF (
                OLD.payload->'artifactWatch' = 'true'::jsonb
@@ -2054,26 +2120,31 @@ BEGIN
                  ) removed_roots
                )
              )
-             OR EXISTS (
-               SELECT 1
-               FROM (
-                 SELECT o.val
-                 FROM jsonb_array_elements(coalesce(OLD.payload->'spaces', '[]'::jsonb)) AS o(val)
-                 EXCEPT
-                 SELECT n.val
-                 FROM jsonb_array_elements(coalesce(NEW.payload->'spaces', '[]'::jsonb)) AS n(val)
-               ) removed_spaces
+             OR (
+               old_spaces_is_array
+               AND EXISTS (
+                 SELECT 1
+                 FROM (
+                   SELECT o.val
+                   FROM jsonb_array_elements(coalesce(OLD.payload->'spaces', '[]'::jsonb)) AS o(val)
+                   EXCEPT
+                   SELECT n.val
+                   FROM jsonb_array_elements(coalesce(NEW.payload->'spaces', '[]'::jsonb)) AS n(val)
+                 ) removed_spaces
+               )
              ) THEN
             RAISE EXCEPTION 'worker role cannot shrink summary_tree_document cleanup payload or alter watch metadata'
               USING ERRCODE = '55000';
           END IF;
 
-          -- Non-watch `generation` immutability/bounds (generation-less rows already stripped above):
+          -- Non-watch `generation` immutability/bounds (generation-less / null-generation rows already stripped above):
           -- * Never strip, lower, or pass non-integer/overflow values for `generation`,
           -- * Never raise `generation` above `document_summary_trees.build_generation` or against
           --   a live `ready` non-withdrawn summary tree.
           IF OLD.payload->'artifactWatch' IS DISTINCT FROM 'true'::jsonb
-             AND (OLD.payload ? 'generation') THEN
+             AND (OLD.payload ? 'generation')
+             AND jsonb_typeof(OLD.payload->'generation') = 'number'
+             AND (OLD.payload->>'generation') ~ '^[0-9]{1,18}$' THEN
             IF NOT (NEW.payload ? 'generation')
                OR jsonb_typeof(NEW.payload->'generation') <> 'number'
                OR (NEW.payload->>'generation') !~ '^[0-9]{1,18}$' THEN
@@ -2470,8 +2541,8 @@ BEGIN
       RAISE EXCEPTION 'worker role cannot insert documents with missing/mismatched org_id, project_id, run_id, or user_id'
         USING ERRCODE = '55000';
     END IF;
-    -- Worker roles cannot forge canonical version chains, reindex links, or pre-superseded/pre-purged
-    -- documents on INSERT (preventing trigger-0021 supersession smuggling against live documents).
+    -- Worker roles cannot forge canonical version chains, reindex links, pre-superseded/pre-purged
+    -- documents, or pre-completed/pre-blocked documents on INSERT.
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
        AND EXISTS (
          SELECT 1
@@ -2480,8 +2551,9 @@ BEGIN
             OR n.reindex_of IS NOT NULL
             OR n.superseded_at IS NOT NULL
             OR n.purged_at IS NOT NULL
+            OR n.status IN ('completed', 'pii_blocked')
        ) THEN
-      RAISE EXCEPTION 'worker role cannot insert documents with canonical_id, reindex_of, superseded_at, or purged_at'
+      RAISE EXCEPTION 'worker role cannot insert documents with canonical_id, reindex_of, superseded_at, purged_at, or terminal/blocked status'
         USING ERRCODE = '55000';
     END IF;
     -- Worker roles cannot link inserted documents to cross-org documents via reuse/dedup/version columns.
@@ -3473,14 +3545,23 @@ BEGIN
         USING ERRCODE = '55000';
     END IF;
 
-    -- Worker roles cannot downgrade documents.indexing_mode from 'full' (prevents forging partial-backfill retirement).
+    -- Worker roles cannot downgrade documents.indexing_mode from 'full' (prevents forging partial-backfill
+    -- retirement) and cannot mutate indexing_mode on already pii_blocked documents (prevents upgrading a
+    -- deferred pii_blocked document into 'full' to bypass irreversible withdrawal).
     IF NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT')
-       AND EXISTS (
-         SELECT o.id FROM old_rows o WHERE o.indexing_mode = 'full'
-         INTERSECT
-         SELECT n.id FROM new_rows n WHERE n.indexing_mode IS DISTINCT FROM 'full'
+       AND (
+         EXISTS (
+           SELECT o.id FROM old_rows o WHERE o.indexing_mode = 'full'
+           INTERSECT
+           SELECT n.id FROM new_rows n WHERE n.indexing_mode IS DISTINCT FROM 'full'
+         )
+         OR EXISTS (
+           SELECT o.id, o.indexing_mode FROM old_rows o WHERE o.status = 'pii_blocked'
+           EXCEPT
+           SELECT n.id, n.indexing_mode FROM new_rows n
+         )
        ) THEN
-      RAISE EXCEPTION 'worker role cannot downgrade documents.indexing_mode from full'
+      RAISE EXCEPTION 'worker role cannot downgrade documents.indexing_mode from full or mutate indexing_mode on pii_blocked documents'
         USING ERRCODE = '55000';
     END IF;
 
@@ -5583,9 +5664,29 @@ BEGIN
       END IF;
     END IF;
 
+    -- Freeze `stats` in place on already-completed `pii-detect` stage rows for worker roles so a
+    -- compromised worker cannot stamp `stats.firstPass` onto an ordinary completed checkpoint.
+    IF OLD.stage_name = 'pii-detect'
+       AND OLD.status = 'completed'
+       AND NEW.status = 'completed'
+       AND NEW.stats IS DISTINCT FROM OLD.stats THEN
+      SELECT current_user = r.rolname
+        INTO is_table_owner
+      FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+      WHERE c.oid = 'public.document_run_stage_states'::regclass;
+      IF NOT coalesce(is_table_owner, false)
+         AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+        RAISE EXCEPTION 'worker role cannot mutate stats on a completed pii-detect stage state'
+          USING ERRCODE = '55000';
+      END IF;
+    END IF;
+
     -- Allow worker roles to reopen an already-completed `pii-detect` stage ONLY for a fenced
     -- changed-Markdown rescan during active ingestion (active run with `piiPolicy.enabled = true`,
-    -- non-terminal/non-blocked document, strictly higher attempt count, and a fresh non-null `attempt_token`).
+    -- strictly higher attempt count, fresh non-null `attempt_token`, and either an in-flight
+    -- non-terminal/non-blocked document OR a provisional `stats.firstPass` checkpoint on a
+    -- first-pass-completed document whose Markdown was replaced during the active run).
     IF OLD.stage_name = 'pii-detect'
        AND OLD.status = 'completed'
        AND NEW.status IS DISTINCT FROM 'completed' THEN
@@ -5610,7 +5711,14 @@ BEGIN
              WHERE pr.id = NEW.run_id
                AND pr.status IN ('queued', 'processing')
                AND (pr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
-               AND coalesce(d.status, '') NOT IN ('completed', 'pii_blocked', 'failed', 'cancelled')
+               AND (
+                 coalesce(d.status, '') NOT IN ('completed', 'pii_blocked', 'failed', 'cancelled')
+                 OR (
+                   d.status = 'completed'
+                   AND OLD.stats ? 'firstPass'
+                   AND jsonb_typeof(OLD.stats->'firstPass') = 'object'
+                 )
+               )
            )
          ) THEN
         RAISE EXCEPTION 'worker role cannot reopen a completed pii-detect stage state'
@@ -5628,10 +5736,11 @@ BEGIN
   END IF;
 
   -- Prevent worker roles from starting or transitioning a `pii-detect` stage row into `processing`
-  -- on a run that has not enabled `piiPolicy`.
+  -- unless the owning run is active with `piiPolicy.enabled = true` and the document is eligible
+  -- (in-flight non-terminal/non-blocked, or a fenced first-pass reopen already verified above).
   IF NEW.stage_name = 'pii-detect'
      AND NEW.status = 'processing'
-     AND (TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'processing') THEN
+     AND (TG_OP = 'INSERT' OR OLD.stage_name IS DISTINCT FROM 'pii-detect' OR OLD.status IS DISTINCT FROM 'processing') THEN
     SELECT current_user = r.rolname
       INTO is_table_owner
     FROM pg_catalog.pg_class c
@@ -5642,10 +5751,42 @@ BEGIN
        AND NOT EXISTS (
          SELECT 1
          FROM public.project_runs pr
+         JOIN public.documents d
+           ON d.id = NEW.document_id
+          AND d.run_id = pr.id
          WHERE pr.id = NEW.run_id
+           AND pr.status IN ('queued', 'processing')
            AND (pr.pipeline->'piiPolicy'->'enabled') IS NOT DISTINCT FROM 'true'::jsonb
+           AND (
+             coalesce(d.status, '') NOT IN ('completed', 'pii_blocked', 'failed', 'cancelled')
+             OR (
+               d.status = 'completed'
+               AND (
+                 (
+                   TG_OP = 'UPDATE'
+                   AND OLD.stage_name = 'pii-detect'
+                   AND OLD.status = 'completed'
+                   AND OLD.stats ? 'firstPass'
+                   AND jsonb_typeof(OLD.stats->'firstPass') = 'object'
+                 )
+                 OR (
+                   TG_OP = 'INSERT'
+                   AND EXISTS (
+                     SELECT 1
+                     FROM public.document_run_stage_states ex
+                     WHERE ex.run_id = NEW.run_id
+                       AND ex.document_id = NEW.document_id
+                       AND ex.stage_name = 'pii-detect'
+                       AND ex.status = 'completed'
+                       AND ex.stats ? 'firstPass'
+                       AND jsonb_typeof(ex.stats->'firstPass') = 'object'
+                   )
+                 )
+               )
+             )
+           )
        ) THEN
-      RAISE EXCEPTION 'worker role cannot set processing pii-detect stage state when piiPolicy is disabled'
+      RAISE EXCEPTION 'worker role cannot set processing pii-detect stage state outside an active PII-enabled run on an eligible document'
         USING ERRCODE = '55000';
     END IF;
   END IF;
@@ -5680,6 +5821,50 @@ BEGIN
       BEFORE INSERT OR UPDATE ON public.document_run_stage_states
       FOR EACH ROW
       EXECUTE FUNCTION public.enforce_stage_state_pii_basis_integrity();
+  END IF;
+END;
+$$;
+--> statement-breakpoint
+-- Prevent worker roles from directly deleting `pii-detect` stage state rows (cascade deletes
+-- from document/run retention run at `pg_trigger_depth() > 1` and remain permitted; direct worker
+-- deletes of non-PII rows such as `extract-markdown` in resume-runner remain permitted).
+CREATE OR REPLACE FUNCTION public.enforce_stage_state_worker_delete_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public
+AS $$
+DECLARE
+  is_table_owner boolean;
+BEGIN
+  IF OLD.stage_name = 'pii-detect' AND pg_trigger_depth() <= 1 THEN
+    SELECT current_user = r.rolname
+      INTO is_table_owner
+    FROM pg_catalog.pg_class c
+    JOIN pg_catalog.pg_roles r ON r.oid = c.relowner
+    WHERE c.oid = 'public.document_run_stage_states'::regclass;
+    IF NOT coalesce(is_table_owner, false)
+       AND NOT has_table_privilege(current_user, 'public.project_run_brief_attempts', 'SELECT') THEN
+      RAISE EXCEPTION 'worker role cannot delete pii-detect stage state rows'
+        USING ERRCODE = '55000';
+    END IF;
+  END IF;
+  RETURN OLD;
+END;
+$$;
+--> statement-breakpoint
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_trigger
+    WHERE tgname = 'trg_enforce_stage_state_worker_delete_guard'
+      AND tgrelid = 'public.document_run_stage_states'::regclass
+      AND NOT tgisinternal
+  ) THEN
+    CREATE TRIGGER trg_enforce_stage_state_worker_delete_guard
+      BEFORE DELETE ON public.document_run_stage_states
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_stage_state_worker_delete_guard();
   END IF;
 END;
 $$;

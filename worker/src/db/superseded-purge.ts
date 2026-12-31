@@ -1851,6 +1851,13 @@ function safeSummaryTreeArtifactRoot(root: unknown, documentId: string): string 
  *   still sit beside rows and text of the earlier tree, and nothing of that may stay.
  * An entry without a generation (queued before the column existed) is removed as before.
  */
+class SummaryTreeDocumentLockBusyError extends Error {
+  constructor() {
+    super("Summary tree document lock busy");
+    this.name = "SummaryTreeDocumentLockBusyError";
+  }
+}
+
 async function removeDocumentSummaryTree(
   client: Sql<Record<string, unknown>>,
   storage: PurgeStorage,
@@ -1864,9 +1871,17 @@ async function removeDocumentSummaryTree(
   if (!SAFE_DOCUMENT_ID.test(documentId) || !SAFE_ID.test(orgId) || !SAFE_ID.test(projectId) || row.target !== `${orgId}|${projectId}|${documentId}`) {
     throw new Error(`Refusing malformed summary_tree_document entry: ${row.target}`);
   }
-  const [doc] = await client<{ org_id: string | null; project_id: string | null }[]>`
-    select org_id, project_id from documents where id = ${documentId} for update
-  `;
+  let doc: { org_id: string | null; project_id: string | null } | undefined;
+  try {
+    [doc] = await client<{ org_id: string | null; project_id: string | null }[]>`
+      select org_id, project_id from documents where id = ${documentId} for update nowait
+    `;
+  } catch (lockError) {
+    if ((lockError as { code?: string } | null)?.code === "55P03") {
+      throw new SummaryTreeDocumentLockBusyError();
+    }
+    throw lockError;
+  }
   // A queue row never reaches into another tenant's document.
   if (doc && (doc.org_id !== orgId || doc.project_id !== projectId)) {
     throw new Error(`Refusing summary_tree_document entry for a document of another project: ${row.target}`);
@@ -3319,16 +3334,24 @@ export async function drainStorageCleanupQueue(
                 throw new Error("Refusing unverified summary tree artifact watch roots");
               }
             }
-            const [doc] = await client<{ org_id: string; project_id: string; withdrawn: boolean }[]>`
-              select d.org_id, d.project_id,
-                (d.purged_at is not null or coalesce((d.metadata->'pii'->>'blocked')::boolean, false)
-                 or coalesce((d.metadata->'pii'->>'redacted')::boolean, false)
-                 or coalesce(jsonb_array_length(case when jsonb_typeof(d.metadata->'pii'->'withheldArtifactUris') = 'array'
-                    then d.metadata->'pii'->'withheldArtifactUris' else '[]'::jsonb end), 0) > 0
-                 or exists (select 1 from pii_detections pd where pd.document_id = d.id and pd.redacted)
-                 or exists (select 1 from document_summary_trees t where t.document_id = d.id
-                    and (t.skip_reason = 'corrected' or t.error = 'pii-withheld'))) as withdrawn
-              from documents d where d.id = ${documentId} for update of d`;
+            let doc: { org_id: string; project_id: string; withdrawn: boolean } | undefined;
+            try {
+              [doc] = await client<{ org_id: string; project_id: string; withdrawn: boolean }[]>`
+                select d.org_id, d.project_id,
+                  (d.purged_at is not null or coalesce((d.metadata->'pii'->>'blocked')::boolean, false)
+                   or coalesce((d.metadata->'pii'->>'redacted')::boolean, false)
+                   or coalesce(jsonb_array_length(case when jsonb_typeof(d.metadata->'pii'->'withheldArtifactUris') = 'array'
+                      then d.metadata->'pii'->'withheldArtifactUris' else '[]'::jsonb end), 0) > 0
+                   or exists (select 1 from pii_detections pd where pd.document_id = d.id and pd.redacted)
+                   or exists (select 1 from document_summary_trees t where t.document_id = d.id
+                      and (t.skip_reason = 'corrected' or t.error = 'pii-withheld'))) as withdrawn
+                from documents d where d.id = ${documentId} for update of d nowait`;
+            } catch (lockError) {
+              if ((lockError as { code?: string } | null)?.code === "55P03") {
+                throw new SummaryTreeDocumentLockBusyError();
+              }
+              throw lockError;
+            }
             if (doc && (doc.org_id !== orgId || doc.project_id !== projectId)) throw new Error("Artifact watch document belongs to another project");
             if (!doc || doc.withdrawn) {
               for (const root of roots) await purgePrefix(txStorage, `${root}/`, () => false);
@@ -3369,6 +3392,21 @@ export async function drainStorageCleanupQueue(
         result.purged += 1;
       });
     } catch (error) {
+      if (error instanceof SummaryTreeDocumentLockBusyError) {
+        const row = claimed as StorageCleanupRow | null;
+        if (row) {
+          failedIds.push(row.id);
+          // Release the queue row lock on rollback so concurrent summary-tree publication
+          // holding the document lock completes without a 40P01 deadlock, then defer briefly.
+          await sql`
+            update storage_cleanup_queue
+            set not_before = greatest(not_before, now() + interval '1 minute')
+            where id = ${row.id}
+          `.catch(() => {});
+        }
+        result.deferred = (result.deferred ?? 0) + 1;
+        continue;
+      }
       result.failed += 1;
       const message = error instanceof Error ? error.message.split("\n")[0] ?? "" : String(error);
       const row = claimed as StorageCleanupRow | null;

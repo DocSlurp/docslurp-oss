@@ -1912,14 +1912,14 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         tx.savepoint((sp) => sp`
           insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-          values ('d11_clone_det', 'o1', 'u1', 'p_ret', 'r11_new', 'det-blk.pdf', 'application/pdf', 'u1/det/raw/blk.pdf', 'completed', 1)
+          values ('d11_clone_det', 'o1', 'u1', 'p_ret', 'r11_new', 'det-blk.pdf', 'application/pdf', 'u1/det/raw/blk.pdf', 'processing', 1)
         `),
       ).rejects.toMatchObject({ code: "23514" });
       // Direct clone of a superseded purged_at doc (d11_old) is also rejected!
       await expect(
         tx.savepoint((sp) => sp`
           insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-          values ('d11_clone_sup', 'o1', 'u1', 'p_ret', 'r11_new', 'manifest.pdf', 'application/pdf', 'u1/r11_purged/raw/manifest.pdf', 'completed', 1)
+          values ('d11_clone_sup', 'o1', 'u1', 'p_ret', 'r11_new', 'manifest.pdf', 'application/pdf', 'u1/r11_purged/raw/manifest.pdf', 'processing', 1)
         `),
       ).rejects.toMatchObject({ code: "23514" });
       // Worker cannot directly insert or tamper with storage_prefix rows in storage_cleanup_queue!
@@ -2014,7 +2014,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         sql`
           insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-          values ('d12_revive', 'o1', 'u1', 'p12_ret', 'r12_live', 'gpu-manifest.pdf', 'application/pdf', 'u1/r12_pop/raw/gpu-manifest.pdf', 'completed', 1)
+          values ('d12_revive', 'o1', 'u1', 'p12_ret', 'r12_live', 'gpu-manifest.pdf', 'application/pdf', 'u1/r12_pop/raw/gpu-manifest.pdf', 'processing', 1)
         `,
       ).rejects.toMatchObject({ code: "23514" });
     } finally {
@@ -2287,7 +2287,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         tx.savepoint((sp) => sp`
           insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-          values ('d13_ub_clone', 'o1', 'u1', 'p12_ret', 'r12_live', 'ub.pdf', 'application/pdf', 'u1/r13_ub_purged/raw/ub.pdf', 'completed', 1)
+          values ('d13_ub_clone', 'o1', 'u1', 'p12_ret', 'r12_live', 'ub.pdf', 'application/pdf', 'u1/r13_ub_purged/raw/ub.pdf', 'processing', 1)
         `),
       ).rejects.toMatchObject({ code: "23514" });
     });
@@ -2697,13 +2697,13 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       // R16-B1 ingestion: Org 1 can still ingest u1/r1/raw/mvidia-r17.pdf despite Org 2 doc id='mvidia-r17'.
       await tx`
         insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-        values ('d17_o1_ing', 'o1', 'u1', 'p1', 'r1', 'mvidia-r17.pdf', 'application/pdf', 'u1/r1/raw/mvidia-r17.pdf', 'completed', 1)
+        values ('d17_o1_ing', 'o1', 'u1', 'p1', 'r1', 'mvidia-r17.pdf', 'application/pdf', 'u1/r1/raw/mvidia-r17.pdf', 'processing', 1)
       `;
       // R16-B2: Cross-org run_id insert & project_id update rejected (55000).
       await expect(
         tx.savepoint((sp) => sp`
           insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-          values ('d17_poison_run', 'o1', 'u1', 'p1', 'r_other', 'ok.pdf', 'application/pdf', 'u1/r1/raw/ok.pdf', 'completed', 1)
+          values ('d17_poison_run', 'o1', 'u1', 'p1', 'r_other', 'ok.pdf', 'application/pdf', 'u1/r1/raw/ok.pdf', 'processing', 1)
         `),
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
@@ -3236,7 +3236,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         tx.savepoint((sp) => sp`
           insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
-          values ('d20_uco_orig', 'o1', 'u_moved20', 'p1', 'r20_o1_moved', 'orig.pdf', 'application/pdf', 'u_moved20/s20_o2/raw/orig.pdf', 'completed', 1)
+          values ('d20_uco_orig', 'o1', 'u_moved20', 'p1', 'r20_o1_moved', 'orig.pdf', 'application/pdf', 'u_moved20/s20_o2/raw/orig.pdf', 'processing', 1)
         `),
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
@@ -4580,12 +4580,12 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       order by target asc
     `;
     const r27ErrByTarget = new Map(r27ErrRows.map((r) => [r.target, r.last_error ?? ""]));
-    expect(r27ErrByTarget.get("o2/r27-gone/doppler/d27-gone/")).toContain("Refusing cross-organization figure folder");
-    expect(r27ErrByTarget.get("mystery-root/r27-gone/doppler/d27-unres/")).toContain("Refusing unverified figure folder");
-    expect(r27ErrByTarget.get("o1|p1|d27-gone-st-f")).toContain("Refusing cross-organization summary tree artifact folder");
-    expect(r27ErrByTarget.get("o1|p1|d27-gone-st-u")).toContain("Refusing unverified summary tree artifact folder");
-    expect(r27ErrByTarget.get("o1|p1|d27-gone-w-f|artifact-watch")).toContain("Refusing cross-organization summary tree artifact watch roots");
-    expect(r27ErrByTarget.get("o1|p1|d27-gone-w-u|artifact-watch")).toContain("Refusing unverified summary tree artifact watch roots");
+    expect(r27ErrByTarget.get("o2/r27-gone/doppler/d27-gone/")).toBe("Refusing cross-organization figure folder: o2/r27-gone/doppler/d27-gone/");
+    expect(r27ErrByTarget.get("mystery-root/r27-gone/doppler/d27-unres/")).toBe("Refusing unverified figure folder: mystery-root/r27-gone/doppler/d27-unres/");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-st-f")).toBe("Refusing cross-organization summary tree artifact folder: o1|p1|d27-gone-st-f");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-st-u")).toBe("Refusing unverified summary tree artifact folder: o1|p1|d27-gone-st-u");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-w-f|artifact-watch")).toBe("Refusing cross-organization summary tree artifact watch roots");
+    expect(r27ErrByTarget.get("o1|p1|d27-gone-w-u|artifact-watch")).toBe("Refusing unverified summary tree artifact watch roots");
     await sql`
       delete from storage_cleanup_queue
       where target in (
@@ -4639,7 +4639,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       select prefix_authorized, last_error from storage_cleanup_queue where target = 'o1|p1|d28-live-der'
     `;
     expect(r28DerRow?.prefix_authorized).toBe(true);
-    expect(r28DerRow?.last_error ?? "").toContain("Refusing unverified summary tree artifact folder");
+    expect(r28DerRow?.last_error).toBe("Refusing unverified summary tree artifact folder: o1|p1|d28-live-der");
     await sql`delete from storage_cleanup_queue where target = 'o1|p1|d28-live-der'`;
     await sql`delete from documents where id = 'd28-live-der'`;
     await sql`delete from document_cleanup_queue where document_id = 'd28-live-der'`;
@@ -4662,10 +4662,12 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     `;
     await sql.begin(async (tx) => {
       await tx`set local role docslurp_worker`;
-      // Previously committed terminal run with stale non-null lease: worker cannot complete doc even after touching run row.
+      // Previously committed terminal run with stale non-null lease: worker cannot complete doc even
+      // after two-statement xmin refresh + lease restore (Adversarial R28 BLOCKER 1).
       await expect(
         tx.savepoint((sp) => sp`update documents set status = 'completed' where id = 'd28-stale-term'`),
       ).rejects.toMatchObject({ code: "55000" });
+      await tx`update project_runs set stage = stage where id = 'r28-stale-term'`;
       await tx`update project_runs set lease_expires_at = now() + interval '5 minutes' where id = 'r28-stale-term'`;
       await expect(
         tx.savepoint((sp) => sp`update documents set status = 'completed' where id = 'd28-stale-term'`),
@@ -4705,14 +4707,24 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         ('d27_pii_blk', 'o2', 'u2', 'p2', 'r27_pii_act', 'blk.pdf', 'application/pdf', 'u2/r27_pii_act/raw/blk.pdf', 'pii_blocked', 1),
         ('d27_pii_proc', 'o2', 'u2', 'p2', 'r27_pii_act', 'proc.pdf', 'application/pdf', 'u2/r27_pii_act/raw/proc.pdf', 'processing', 1),
         ('d28-rescan', 'o2', 'u2', 'p2', 'r27_pii_act', 'rescan.pdf', 'application/pdf', 'u2/r27_pii_act/raw/rescan.pdf', 'processing', 1),
+        ('d29-fp-comp', 'o2', 'u2', 'p2', 'r27_pii_act', 'fp.pdf', 'application/pdf', 'u2/r27_pii_act/raw/fp.pdf', 'completed', 1),
+        ('d29-ord-comp', 'o2', 'u2', 'p2', 'r27_pii_act', 'ord.pdf', 'application/pdf', 'u2/r27_pii_act/raw/ord.pdf', 'completed', 1),
         ('d28-0169', 'o2', 'u2', 'p2', 'r_done', 'legacy0169.pdf', 'application/pdf', 'u2/r_done/raw/legacy0169.pdf', 'completed', 1)
     `;
     await sql`
-      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token)
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, indexing_mode, page_count)
+      values ('d29-vis-blk', 'o2', 'u2', 'p2', 'r27_pii_act', 'visblk.pdf', 'application/pdf', 'u2/r27_pii_act/raw/visblk.pdf', 'pii_blocked', 'visual', 1)
+    `;
+    await sql`
+      insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, attempt_token, stats)
       values
-        ('r27_pii_act', 'd27_pii_blk', 'pii-detect', 'completed', 1, 'tok-blk-1'),
-        ('r27_pii_act', 'd27_pii_proc', 'pii-detect', 'processing', 1, 'tok-proc-1'),
-        ('r27_pii_act', 'd28-rescan', 'pii-detect', 'completed', 1, 'tok-rescan-1')
+        ('r27_pii_act', 'd27_pii_blk', 'pii-detect', 'completed', 1, 'tok-blk-1', '{}'::jsonb),
+        ('r27_pii_act', 'd27_pii_proc', 'pii-detect', 'processing', 1, 'tok-proc-1', '{}'::jsonb),
+        ('r27_pii_act', 'd28-rescan', 'pii-detect', 'completed', 1, 'tok-rescan-1', '{}'::jsonb),
+        ('r27_pii_act', 'd29-fp-comp', 'pii-detect', 'completed', 1, 'tok-fp-1', '{"firstPass":{"markdown":"v1","markdownSha256":"abc"}}'::jsonb),
+        ('r27_pii_act', 'd29-fp-comp', 'index', 'completed', 1, 'tok-fp-idx', '{"firstPass":{"markdown":"v1","markdownSha256":"abc"}}'::jsonb),
+        ('r27_pii_act', 'd29-ord-comp', 'pii-detect', 'completed', 1, 'tok-ord-1', '{}'::jsonb),
+        ('r27_pii_act', 'd29-ord-comp', 'extract-markdown', 'processing', 1, 'tok-ext-1', '{}'::jsonb)
     `;
     await sql`
       insert into document_summary_trees (document_id, org_id, project_id, run_id, status, build_generation)
@@ -4752,9 +4764,17 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         ledger27.startDocumentStage(rescanState!, "d28-rescan", "pii-detect", { reopenCompleted: true }),
       ).rejects.toBeInstanceOf(StaleExecutionError);
-      // Matching observed checkpoint token reopens cleanly under docslurp_worker:
+      // Matching observed checkpoint token reopens cleanly under docslurp_worker (both in-flight processing
+      // document AND first-pass provisional completed document stamped with stats.firstPass — Architect R28 HIGH 1):
       rescanState!.setStageAttemptToken("d28-rescan", "pii-detect", "tok-rescan-1");
       await ledger27.startDocumentStage(rescanState!, "d28-rescan", "pii-detect", { reopenCompleted: true });
+      rescanState!.setStageAttemptToken("d29-fp-comp", "pii-detect", "tok-fp-1");
+      await ledger27.startDocumentStage(rescanState!, "d29-fp-comp", "pii-detect", { reopenCompleted: true });
+      // Ordinary completed document (without stats.firstPass) on the SAME active run remains refused (55000):
+      rescanState!.setStageAttemptToken("d29-ord-comp", "pii-detect", "tok-ord-1");
+      await expect(
+        ledger27.startDocumentStage(rescanState!, "d29-ord-comp", "pii-detect", { reopenCompleted: true }),
+      ).rejects.toMatchObject({ code: "55000" });
       // Architect R27 HIGH 2: Real withdrawSummaryTreeForPii on legacy 0169 generation-less row succeeds and stays unconditional!
       const withdrew0169 = await withdrawSummaryTreeForPii(sql as never, "d28-0169");
       expect(withdrew0169).toBe(true);
@@ -4839,12 +4859,107 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           where kind = 'summary_tree_document' and target = 'o2|p2|d27_nogen'
         `),
       ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R28 BLOCKER 2:
+      // * Worker cannot delete pii-detect stage rows, rename stage_name, forge stats.firstPass in place,
+      //   insert processing pii-detect on pii_blocked/completed doc, directly insert completed/pii_blocked doc,
+      //   or upgrade indexing_mode on a pii_blocked deferred document (while deleting extract-markdown still works).
+      await expect(
+        tx.savepoint((sp) => sp`
+          delete from document_run_stage_states
+          where run_id = 'r27_pii_act' and document_id = 'd27_pii_blk' and stage_name = 'pii-detect'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_run_stage_states
+          set stage_name = 'renamed-pii'
+          where run_id = 'r27_pii_act' and document_id = 'd27_pii_blk' and stage_name = 'pii-detect'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update document_run_stage_states
+          set stats = '{"firstPass":{"markdown":"forged"}}'::jsonb
+          where run_id = 'r27_pii_act' and document_id = 'd29-ord-comp' and stage_name = 'pii-detect'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts)
+          values ('r27_pii_act', 'd29-vis-blk', 'pii-detect', 'processing', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d29-forged-done', 'o2', 'u2', 'p2', 'r_done', 'forged.pdf', 'application/pdf', 'u2/r_done/raw/forged.pdf', 'completed', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set indexing_mode = 'full' where id = 'd29-vis-blk'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Legitimate worker delete of extract-markdown stage row remains permitted:
+      await tx`
+        delete from document_run_stage_states
+        where run_id = 'r27_pii_act' and document_id = 'd29-ord-comp' and stage_name = 'extract-markdown'
+      `;
+      // Adversarial R28 BLOCKER 3:
+      // * Worker INSERT of summary_tree_document must match target/artifactWatch parity, carry valid integer
+      //   generation <= build_generation, and cannot target a live non-withdrawn ready summary tree.
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+          values ('summary_tree_document', 'o2', 'o2|p2|d_done', '{"projectId":"p2","documentId":"d_done"}'::jsonb, 'forged')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+          values ('summary_tree_document', 'o2', 'o2|p2|d_done', '{"projectId":"p2","documentId":"d_done","generation":999999}'::jsonb, 'forged')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+          values ('summary_tree_document', 'o2', 'o2|p2|d_done', '{"projectId":"p2","documentId":"d_done","generation":2}'::jsonb, 'forged')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values ('summary_tree_document', 'o2', 'o2|p2|d29-poison', '{"projectId":"p2","documentId":"d29-poison","artifactWatch":true,"artifactRoots":["u2/r_done/summary-tree/d29-poison"]}'::jsonb, 'summary_tree_artifact_watch', now() + interval '1 day')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
     });
-    await sql`delete from storage_cleanup_queue where target in ('o2|p2|d_done', 'o2|p2|d27_nogen', 'o2|p2|d28-0169')`;
+    // Adversarial R28 BLOCKER 3 (3B + 3D): null generation & null spaces on pre-existing owner-seeded row
+    // strip generation (staying unconditional) and do not crash with 22023 scalar error on worker UPDATE!
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+      values (
+        'summary_tree_document', 'o2', 'o2|p2|d29-nullgen',
+        '{"projectId":"p2","documentId":"d29-nullgen","generation":null,"spaces":null,"artifactRoots":["u2/r_done/summary-tree/d29-nullgen"]}'::jsonb,
+        'pii_withheld', now() + interval '1 hour'
+      )
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      await tx`
+        update storage_cleanup_queue
+        set payload = jsonb_set(jsonb_set(payload, '{generation}', '0'::jsonb), '{spaces}', '[]'::jsonb)
+        where kind = 'summary_tree_document' and target = 'o2|p2|d29-nullgen'
+      `;
+      const [nullGenRow] = await tx<{ has_gen: boolean }[]>`
+        select (payload ? 'generation') as has_gen
+        from storage_cleanup_queue
+        where kind = 'summary_tree_document' and target = 'o2|p2|d29-nullgen'
+      `;
+      expect(nullGenRow?.has_gen).toBe(false);
+    });
+    await sql`delete from storage_cleanup_queue where target in ('o2|p2|d_done', 'o2|p2|d27_nogen', 'o2|p2|d28-0169', 'o2|p2|d29-nullgen')`;
     await sql`delete from document_summary_trees where document_id in ('d_done', 'd28-0169')`;
-    await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd28-0169')`;
+    await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169')`;
     await sql`delete from project_runs where id in ('r27_comp', 'r27_n1_comp', 'r27_pii_act')`;
-    await sql`delete from document_cleanup_queue where document_id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd28-0169')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169')`;
     await sql`delete from storage_cleanup_queue where target in ('u1/r27_comp/', 'u1/r27_n1_comp/', 'u2/r27_pii_act/')`;
   }, 60_000);
 
