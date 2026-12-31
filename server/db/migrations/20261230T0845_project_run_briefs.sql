@@ -5200,7 +5200,6 @@ $$;
 --> statement-breakpoint
 DO $$
 BEGIN
-  DROP TRIGGER IF EXISTS trg_enforce_document_source_not_purged ON public.documents;
   IF NOT EXISTS (
     SELECT 1 FROM pg_trigger
     WHERE tgname = 'trg_enforce_document_source_not_purged_ins'
@@ -7318,11 +7317,16 @@ $$;
 --> statement-breakpoint
 DO $$
 BEGIN
-  DROP TRIGGER IF EXISTS trg_enforce_summary_tree_nodes_worker_delete_guard ON public.document_summary_tree_nodes;
-  CREATE TRIGGER trg_enforce_summary_tree_nodes_worker_delete_guard
-    BEFORE INSERT OR UPDATE OR DELETE ON public.document_summary_tree_nodes
-    FOR EACH ROW
-    EXECUTE FUNCTION public.enforce_summary_tree_nodes_worker_delete_guard();
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_summary_tree_nodes_worker_delete_guard'
+      AND tgrelid = 'public.document_summary_tree_nodes'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_summary_tree_nodes_worker_delete_guard
+      BEFORE INSERT OR UPDATE OR DELETE ON public.document_summary_tree_nodes
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_summary_tree_nodes_worker_delete_guard();
+  END IF;
 END;
 $$;
 --> statement-breakpoint
@@ -7421,11 +7425,16 @@ $$;
 --> statement-breakpoint
 DO $$
 BEGIN
-  DROP TRIGGER IF EXISTS trg_enforce_summary_tree_jobs_worker_guard ON public.summary_tree_jobs;
-  CREATE TRIGGER trg_enforce_summary_tree_jobs_worker_guard
-    BEFORE INSERT OR UPDATE OR DELETE ON public.summary_tree_jobs
-    FOR EACH ROW
-    EXECUTE FUNCTION public.enforce_summary_tree_jobs_worker_guard();
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname = 'trg_enforce_summary_tree_jobs_worker_guard'
+      AND tgrelid = 'public.summary_tree_jobs'::regclass
+  ) THEN
+    CREATE TRIGGER trg_enforce_summary_tree_jobs_worker_guard
+      BEFORE INSERT OR UPDATE OR DELETE ON public.summary_tree_jobs
+      FOR EACH ROW
+      EXECUTE FUNCTION public.enforce_summary_tree_jobs_worker_guard();
+  END IF;
 END;
 $$;
 --> statement-breakpoint

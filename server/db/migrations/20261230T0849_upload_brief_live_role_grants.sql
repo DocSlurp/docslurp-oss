@@ -2,15 +2,9 @@
 -- Live roles must work immediately at migration commit before reconcileRoleGrants runs;
 -- reconciliation (server/db/roles.mjs) re-applies the identical grant matrix after migrate.
 DO $$
-DECLARE
-  cleanup_seq text;
-  candidate_seq text;
 BEGIN
   REVOKE ALL ON public.purged_source_keys FROM PUBLIC;
   REVOKE ALL ON public.project_run_brief_attempts FROM PUBLIC;
-
-  cleanup_seq := pg_catalog.pg_get_serial_sequence('public.run_artifact_cleanup_queue', 'id');
-  candidate_seq := pg_catalog.pg_get_serial_sequence('public.project_run_brief_candidates', 'candidate_seq');
 
   IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = 'docslurp_worker') THEN
     REVOKE ALL ON public.purged_source_keys FROM docslurp_worker;
@@ -18,8 +12,8 @@ BEGIN
 
     REVOKE ALL ON public.run_artifact_cleanup_queue FROM docslurp_worker;
     GRANT SELECT, INSERT, UPDATE, DELETE ON public.run_artifact_cleanup_queue TO docslurp_worker;
-    IF cleanup_seq IS NOT NULL THEN
-      EXECUTE 'GRANT USAGE, SELECT ON SEQUENCE ' || cleanup_seq || ' TO docslurp_worker';
+    IF pg_catalog.to_regclass('public.run_artifact_cleanup_queue_id_seq') IS NOT NULL THEN
+      GRANT USAGE, SELECT ON SEQUENCE public.run_artifact_cleanup_queue_id_seq TO docslurp_worker;
     END IF;
 
     REVOKE ALL ON public.project_run_briefs FROM docslurp_worker;
@@ -34,8 +28,8 @@ BEGIN
     ) ON public.project_run_briefs TO docslurp_worker;
 
     REVOKE ALL ON public.project_run_brief_candidates FROM docslurp_worker;
-    IF candidate_seq IS NOT NULL THEN
-      EXECUTE 'REVOKE ALL ON SEQUENCE ' || candidate_seq || ' FROM docslurp_worker';
+    IF pg_catalog.to_regclass('public.project_run_brief_candidates_candidate_seq_seq') IS NOT NULL THEN
+      REVOKE ALL ON SEQUENCE public.project_run_brief_candidates_candidate_seq_seq FROM docslurp_worker;
     END IF;
     GRANT DELETE ON public.project_run_brief_candidates TO docslurp_worker;
     GRANT SELECT (
