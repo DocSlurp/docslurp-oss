@@ -5,10 +5,19 @@ import { lexicalIndexKeyColumnPresent } from "./lexical-index-key.js";
 import type { PageFactUpsert } from "../pipeline/page-facts.js";
 import type { DocumentRowScope } from "./document-records.js";
 import { DocumentNotFoundError, DocumentOutOfScopeError } from "./missing-document.js";
+import { StaleExecutionError } from "./execution-ownership.js";
 import { batchedRows, jsonRowsText, wellFormed } from "./sql-helpers.js";
 import { compareKeys } from "./lock-order.js";
 import { pipelineTransaction } from "./transaction-pipeline.js";
 import { retryTransaction } from "./transaction-retry.js";
+import {
+  invalidateRunBriefsForDocument,
+  notifyBriefQueue,
+  recordRunBriefCandidatesWithStatus,
+  runBriefTablesPresent,
+  selectBriefCandidatePagesDetailed,
+  type RunBriefCandidatePageInput,
+} from "./run-brief-ledger.js";
 
 /** The document content port stages write through (pipeline CheckpointStore.content). */
 export type DocumentContentWriter = Pick<PostgresDocumentContent, keyof PostgresDocumentContent>;
@@ -274,23 +283,200 @@ export class PostgresDocumentContent {
       token_estimate: page.tokenEstimate,
     }));
 
-    for (const batch of batchedRows(rows)) {
-      await this.scopedWrite(scope, (inScope) => this.sql`
-        insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
-        select r.id, r.document_id, r.run_id, r.user_id, r.page_number, r.text, r.token_estimate
-        from jsonb_to_recordset(${jsonRowsText(batch)}::text::jsonb) as r(
-          id text, document_id text, run_id text, user_id text, page_number integer, text text, token_estimate integer
-        )
-        where ${inScope}
-        on conflict (id) do update
-        set run_id = excluded.run_id,
-            user_id = excluded.user_id,
-            page_number = excluded.page_number,
-            text = excluded.text,
-            token_estimate = excluded.token_estimate
-        -- An id collision with another document's row never overwrites it.
-        where document_pages.document_id = excluded.document_id
-      `);
+    if (!scope.orgId) {
+      throw new DocumentOutOfScopeError(scope.documentId, "org");
+    }
+
+    let briefCandidatesDone = !scope.briefCandidate || !scope.expectedExecutionGeneration;
+    const tablesPresent = await runBriefTablesPresent(this.sql);
+    const fallbackCandidates: RunBriefCandidatePageInput[] = [];
+    const batches = [...batchedRows(rows)];
+
+    // Bounded per-batch commits (1,000 rows per transaction) keep first-page visibility fast
+    // and avoid holding document/page-counter trigger locks across a 20,000-page document.
+    for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
+      const batch = batches[batchIndex]!;
+      const isLastBatch = batchIndex === batches.length - 1;
+      let batchInsertedBrief = false;
+      await this.sql.begin(async (tx) => {
+        const client = tx as unknown as Sql<Record<string, unknown>>;
+
+        // 1. Fence execution generation & liveness on the run row BEFORE any document/page read or write.
+        if (scope.expectedExecutionGeneration !== undefined) {
+          const [liveRun] = await client<{ ok: boolean }[]>`
+            select true as ok
+            from project_runs
+            where id = ${scope.runId}
+              and org_id = ${scope.orgId}
+              and execution_generation is not distinct from ${scope.expectedExecutionGeneration}::text
+              and status in ('queued', 'processing')
+              and coalesce(control_state, '') not in ('cancelled', 'dead-letter')
+            for key share
+          `;
+          if (!liveRun?.ok) {
+            throw new StaleExecutionError();
+          }
+        }
+
+        // 2. Lock and validate the owning document row FIRST (canonical lock order: run -> document -> pages).
+        // Never read any document_pages bytes before non-null tenant ownership is verified.
+        const [ownedDoc] = await client<{
+          id: string;
+          status: string;
+          superseded_at: string | null;
+          purged_at: string | null;
+          source_materialization_blocked: boolean | null;
+          materialization_generation: number | null;
+        }[]>`
+          select id, status, superseded_at, purged_at, source_materialization_blocked, materialization_generation
+          from documents
+          where id = ${scope.documentId}
+            and org_id = ${scope.orgId}
+            and run_id = ${scope.runId}
+          for no key update
+        `;
+        if (!ownedDoc) {
+          const [found] = await client<{ org_ok: boolean; run_ok: boolean }[]>`
+            select coalesce(org_id = ${scope.orgId}, false) as org_ok,
+                   coalesce(run_id = ${scope.runId}, false) as run_ok
+            from documents
+            where id = ${scope.documentId}
+            limit 1
+          `;
+          if (found) {
+            const mismatch = !found.org_ok && !found.run_ok ? "org and run" as const : !found.org_ok ? "org" as const : "run" as const;
+            console.error(`[document-content] write out of scope document=${scope.documentId} run=${scope.runId} mismatch=${mismatch}`);
+            throw new DocumentOutOfScopeError(scope.documentId, mismatch);
+          }
+          throw new DocumentNotFoundError(scope.documentId);
+        }
+
+        if (scope.expectedExecutionGeneration !== undefined) {
+          if (
+            ownedDoc.superseded_at !== null ||
+            ownedDoc.purged_at !== null ||
+            ownedDoc.source_materialization_blocked === true ||
+            ["failed", "cancelled", "pii_blocked"].includes(ownedDoc.status)
+          ) {
+            throw new StaleExecutionError();
+          }
+          if (
+            scope.expectedMaterializationGeneration !== undefined &&
+            Number(ownedDoc.materialization_generation ?? 0) !== scope.expectedMaterializationGeneration
+          ) {
+            throw new StaleExecutionError();
+          }
+        }
+
+        // 3. When invoked from a stage attempt, verify this attempt still holds the in-flight stage row
+        // before mutating any pages (blocks Temporal takeover within the same execution generation).
+        if (scope.stageName) {
+          const [heldStage] = await client<{ ok: boolean }[]>`
+            select true as ok
+            from document_run_stage_states
+            where run_id = ${scope.runId}
+              and document_id = ${scope.documentId}
+              and stage_name = ${scope.stageName}
+              and status = 'processing'
+              and attempt_token is not distinct from ${scope.attemptToken ?? null}::text
+            limit 1
+          `;
+          if (!heldStage?.ok) {
+            throw new StaleExecutionError();
+          }
+        }
+
+        // 4. Compare existing page rows inside PostgreSQL under the document lock (zero text returned
+        // over the wire) and upsert only rows belonging to scope.documentId.
+        const writtenRows = await client<{ id: string; page_number: number; replaced: boolean }[]>`
+          with incoming as (
+            select r.id, r.document_id, r.run_id, r.user_id, r.page_number, r.text, r.token_estimate
+            from jsonb_to_recordset(${jsonRowsText(batch)}::text::jsonb) as r(
+              id text, document_id text, run_id text, user_id text, page_number integer, text text, token_estimate integer
+            )
+          ),
+          prior as (
+            select p.id, p.page_number, p.text
+            from document_pages p
+            join incoming i on i.id = p.id
+            where p.document_id = ${scope.documentId}
+          ),
+          upserted as (
+            insert into document_pages (id, document_id, run_id, user_id, page_number, text, token_estimate)
+            select i.id, i.document_id, i.run_id, i.user_id, i.page_number, i.text, i.token_estimate
+            from incoming i
+            on conflict (id) do update
+            set run_id = excluded.run_id,
+                user_id = excluded.user_id,
+                page_number = excluded.page_number,
+                text = excluded.text,
+                token_estimate = excluded.token_estimate
+            -- An id collision with another document's row never overwrites it.
+            where document_pages.document_id = excluded.document_id
+            returning id, page_number, text
+          )
+          select
+            u.id,
+            u.page_number,
+            (pr.id is not null and (pr.text is distinct from u.text or pr.page_number is distinct from u.page_number)) as replaced
+          from upserted u
+          left join prior pr on pr.id = u.id
+        `;
+
+        const replacedExisting = writtenRows.some((row) => row.replaced);
+        if (replacedExisting) {
+          await invalidateRunBriefsForDocument(client, scope.documentId, {
+            orgId: scope.orgId,
+            tablesPresent,
+          });
+          briefCandidatesDone = true;
+        } else if (
+          !briefCandidatesDone &&
+          scope.briefCandidate &&
+          scope.expectedExecutionGeneration &&
+          writtenRows.length > 0
+        ) {
+          const writtenIdSet = new Set(writtenRows.map((row) => row.id));
+          const excluded = scope.briefCandidate.excludePageNumbers;
+          const batchCandidates = batch
+            .filter((row) => writtenIdSet.has(row.id) && !excluded?.has(row.page_number) && row.text.trim().length > 0)
+            .map((row) => ({ pageId: row.id, pageNumber: row.page_number, text: row.text }));
+          const { substantive, fallback } = selectBriefCandidatePagesDetailed(batchCandidates);
+          for (const fb of fallback) {
+            if (
+              fallbackCandidates.length < 2 &&
+              !fallbackCandidates.some((existing) => existing.pageId === fb.pageId || existing.pageNumber === fb.pageNumber)
+            ) {
+              fallbackCandidates.push(fb);
+            }
+          }
+          const toInsert =
+            substantive.length > 0
+              ? substantive
+              : isLastBatch && fallbackCandidates.length > 0
+                ? fallbackCandidates
+                : [];
+          if (toInsert.length > 0) {
+            const res = await recordRunBriefCandidatesWithStatus(client, {
+              orgId: scope.orgId,
+              runId: scope.runId,
+              executionGeneration: scope.expectedExecutionGeneration,
+              documentId: scope.documentId,
+              pages: toInsert,
+              policyFingerprint: scope.briefCandidate.policyFingerprint,
+              piiProof: scope.briefCandidate.piiProof,
+              tablesPresent,
+            });
+            batchInsertedBrief = res.inserted;
+            if (res.stopTrying) briefCandidatesDone = true;
+          }
+        }
+      });
+      if (batchInsertedBrief) {
+        briefCandidatesDone = true;
+        // Wake immediately after the first committed batch with candidates rather than waiting for later batches.
+        notifyBriefQueue(this.sql);
+      }
     }
   }
 
@@ -458,18 +644,22 @@ export class PostgresDocumentContent {
    * predicate), in the same statement that reports whether it was. Out of scope writes nothing and throws: a document of
    * another organization or run (DocumentOutOfScopeError), or one that is gone (DocumentNotFoundError).
    */
-  private async scopedWrite(scope: DocumentRowScope, insert: (inScope: PendingQuery<Row[]>) => PendingQuery<Row[]>): Promise<void> {
+  private async scopedWrite(
+    scope: DocumentRowScope,
+    insert: (inScope: PendingQuery<Row[]>) => PendingQuery<Row[]>,
+    client: Sql<Record<string, unknown>> = this.sql,
+  ): Promise<void> {
     // A data-modifying CTE always runs; its rows exist only when the document is in scope.
-    const [row] = await this.sql<{ in_scope: boolean }[]>`
+    const [row] = await client<{ in_scope: boolean }[]>`
       with in_scope as (
         select 1 from documents where id = ${scope.documentId} and org_id = ${scope.orgId} and run_id = ${scope.runId}
       ),
-      written as (${insert(this.sql`exists (select 1 from in_scope)`)} returning 1)
+      written as (${insert(client`exists (select 1 from in_scope)`)} returning 1)
       select exists (select 1 from in_scope) as in_scope
     `;
     if (row?.in_scope) return;
     // Which predicate failed, as two booleans: no column of another tenant's row leaves the database.
-    const [found] = await this.sql<{ org_ok: boolean; run_ok: boolean }[]>`
+    const [found] = await client<{ org_ok: boolean; run_ok: boolean }[]>`
       select coalesce(org_id = ${scope.orgId}, false) as org_ok, coalesce(run_id = ${scope.runId}, false) as run_ok
       from documents where id = ${scope.documentId} limit 1`;
     if (found) {

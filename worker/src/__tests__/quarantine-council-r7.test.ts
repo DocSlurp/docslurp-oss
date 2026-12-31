@@ -260,7 +260,10 @@ describe("R7-H1: a reprocess re-runs quarantine and parses its own scanned copy,
     } finally {
       await sql`update projects set artifact_retention_days = null where id = 'w'`;
     }
-    expect(deleted).toContain("u1/run-src/markdown/src.md");
+    // Unreferenced source-run artifacts are purged, while the reused Markdown referenced by live `re`
+    // and `run-re`'s own quarantined copy stay protected.
+    expect(deleted).toContain("u1/run-src/quarantine/src");
+    expect(deleted).not.toContain("u1/run-src/markdown/src.md");
     expect(deleted.some((key) => key.startsWith("u1/run-re/"))).toBe(false);
 
     // Deferred materialization and page renders load the document by id: they stage this run's copy, still there.

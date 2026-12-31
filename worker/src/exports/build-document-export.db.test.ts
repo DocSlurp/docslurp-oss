@@ -214,10 +214,10 @@ describe("buildDocumentExport", () => {
       await sql`insert into document_artifact_refs (document_id, slot, uri, run_id, pii_token) values
         ('doc-1', 'doc-1:markdown', 's3://bucket/md/doc-1.md', 'run', null),
         ('doc-1', 'doc-1:html', 's3://bucket/html/doc-1.html', 'run', 'E'),
-        ('doc-1', 'doc-1:heatmap', 's3://bucket/heatmap/doc-1.json', 'run', null)`;
+        ('doc-1', 'doc-1:heatmap', 's3://bucket/u/run/heatmap/doc-1.json', 'run', null)`;
       // A heatmap is not a scan input: it follows the outcome (clean here), not the epoch.
-      objects.set("heatmap/doc-1.json", text("{\"cells\":[]}"));
-      await sql`update project_runs set artifacts = artifacts || ${sql.json({ "doc-1:heatmap": "s3://bucket/heatmap/doc-1.json" })} where id = 'run'`;
+      objects.set("u/run/heatmap/doc-1.json", text("{\"cells\":[]}"));
+      await sql`update project_runs set artifacts = artifacts || ${sql.json({ "doc-1:heatmap": "s3://bucket/u/run/heatmap/doc-1.json" })} where id = 'run'`;
       // The switch off (the deploy has not turned references on): exported as before references, the Markdown included.
       vi.stubEnv("DOCSLURP_FILE_PROXY_ARTIFACT_REFS", "");
       resetArtifactRefsVettingCheck();

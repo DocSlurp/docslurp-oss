@@ -96,6 +96,8 @@ export const WORKER_TABLES = Object.freeze({
   upload_cleanup_owners: { privileges: ["select"], evidence: "worker/src/db/superseded-purge.ts original-upload ownership verification" },
   summary_tree_jobs: { privileges: DML, evidence: "worker/src/summary-tree/backfill-job.ts" },
   storage_cleanup_queue: { privileges: DML, evidence: "worker/src/db/superseded-purge.ts drainStorageCleanupQueue; project_runs trigger" },
+  run_artifact_cleanup_queue: { privileges: DML, evidence: "worker/src/db/maintenance.ts purgeExpiredArtifacts; worker/src/db/superseded-purge.ts drainRunArtifactCleanupQueue (DB trigger enforces run-owned keys & immutable scope)" },
+  purged_source_keys: { privileges: ["select", "insert"], evidence: "retention triggers record purged source keys durably; worker never updates or deletes" },
   upload_session_files: { privileges: ["select"], evidence: "worker/src/db/superseded-purge.ts retained source keys" },
   upload_sessions: { privileges: ["select"], evidence: "worker/src/db/superseded-purge.ts" },
   usage_attribution: { privileges: ["select"], evidence: "worker/src/db/store.ts budget alerts; page-base-fee.ts (view)" },
@@ -126,6 +128,58 @@ export const WORKER_TABLES = Object.freeze({
   worker_maintenance_leases: { privileges: DML, evidence: "worker/src/db/worker-slot-store.ts" },
   worker_slot_tokens: { privileges: DML, evidence: "worker/src/db/worker-slot-store.ts; acquire/renew/release_worker_slot()" },
   project_corpus_stats: { privileges: DML, evidence: "documents trigger apply_project_corpus_stats()" },
+  project_run_briefs: {
+    privileges: [],
+    columns: {
+      select: [
+        "run_id",
+        "org_id",
+        "project_id",
+        "execution_generation",
+        "enrolled",
+        "work_status",
+        "pending_dirty",
+        "source_version",
+        "delivery_revision",
+      ],
+      update: [
+        "pending_dirty",
+        "last_dirty_at",
+        "next_due_at",
+        "run_completed_at",
+        "work_status",
+        "brief",
+        "contributing_sources",
+        "scan_telemetry",
+        "source_version",
+        "delivery_revision",
+        "claim_token",
+        "claimed_until",
+        "updated_at",
+      ],
+    },
+    evidence: "worker/src/db/run-brief-ledger.ts completion wake and transactional withdrawal",
+  },
+  project_run_brief_candidates: {
+    privileges: ["delete"],
+    columns: {
+      select: ["run_id", "execution_generation", "document_id", "slot", "page_id"],
+      insert: [
+        "run_id",
+        "execution_generation",
+        "document_id",
+        "slot",
+        "page_id",
+        "page_number",
+        "text_sha256",
+        "materialization_generation",
+        "policy_fingerprint",
+        "pii_proof",
+      ],
+    },
+    grantSequences: false,
+    evidence: "worker/src/db/run-brief-ledger.ts per-doc cleared candidate writes (excluding internal candidate_seq/committed_at/processed_at/evaluated_pass) and withdrawal deletes",
+  },
   project_run_events: { privileges: ["select", "insert"], evidence: "worker/src/db/run-event-store.ts" },
   project_run_stage_states: { privileges: DML, evidence: "worker/src/db/store.ts run stage state" },
   project_runs: { privileges: DML, evidence: "worker/src/db/store.ts and page-task-store.ts" },
@@ -213,6 +267,7 @@ export const WORKER_DENIED_TABLES = Object.freeze({
   user_settings: "user preferences",
   project_recommendation_seen_events: "per-user reviewed activity IDs; dashboard only",
   project_recommendation_visits: "per-user project review state; dashboard only",
+  project_run_brief_attempts: "brief synthesis provider-cost accounting journal (API only)",
   auth_otp_generations: "Better Auth OTP generation digests and recipient identifiers",
   verification: "Better Auth verification tokens",
   waitlist_signups: "marketing sign-ups (PII)",
@@ -291,6 +346,15 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
       statements.push(`revoke all on ${target} from ${app}`, `grant select on ${target} to ${app}`);
       if (table === "compute_calibration_observations") statements.push(`grant insert on ${target} to ${app}`);
     }
+    // Brief attempt attribution is immutable: the API role may read, append, and update settlement columns only (no DELETE).
+    if (relations.includes("project_run_brief_attempts")) {
+      const target = `public.${quoteIdent("project_run_brief_attempts")}`;
+      statements.push(
+        `revoke all on ${target} from ${app}`,
+        `grant select, insert on ${target} to ${app}`,
+        `grant update ("status", "provider_request_id", "updated_at") on ${target} to ${app}`,
+      );
+    }
   }
   if (has(roles.app)) {
     // pii_page_findings is operator-only (detector confidence): the API role reads and writes none of it, after the
@@ -322,7 +386,7 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
       }
     }
     for (const [sequence, table] of Object.entries(sequences)) {
-      if (WORKER_TABLES[table]?.privileges.includes("insert")) {
+      if (WORKER_TABLES[table]?.privileges.includes("insert") && WORKER_TABLES[table]?.grantSequences !== false) {
         statements.push(`grant usage, select on sequence public.${quoteIdent(sequence)} to ${worker}`);
       }
     }
@@ -332,6 +396,17 @@ export function roleGrantStatements({ owner, roles = DEFAULT_DB_ROLES, present, 
       statements.push(
         `grant usage on schema drizzle to ${worker}`,
         `grant select on drizzle.__drizzle_migrations to ${worker}`,
+      );
+    }
+  }
+  if (relations.includes("purged_source_keys")) {
+    // Append-only purge evidence ledger: both runtime roles may only read and append via retention triggers,
+    // never update or delete recorded keys.
+    statements.push("revoke all on public.purged_source_keys from public");
+    for (const role of [roles.app, roles.worker].filter(has)) {
+      statements.push(
+        `revoke all on public.purged_source_keys from ${quoteIdent(role)}`,
+        `grant select, insert on public.purged_source_keys to ${quoteIdent(role)}`,
       );
     }
   }

@@ -65,13 +65,13 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
       const state = WorkflowState.create(await store.loadRun(refsRun), []);
       state.executionGeneration = state.run.executionGeneration;
       state.stage = "extract-markdown";
-      state.artifactLedger.record(`${refsDoc}:page-1`, "s3://b/refslock/page-1.png");
+      state.artifactLedger.record(`${refsDoc}:page-1`, "s3://b/lock-u1/refslock-run/page-1.png");
       const checkpoint = store.updateProgress(state).then(() => "done", (error: { code?: string }) => error.code ?? "error");
       const whilePagesOpen = await Promise.race([checkpoint, new Promise<string>((resolve) => setTimeout(() => resolve("blocked"), 2_000))]);
       await pages`commit`;
       expect({ whilePagesOpen, after: await checkpoint }).toEqual({ whilePagesOpen: "done", after: "done" });
       const refs = await pg`select uri, active from document_artifact_refs where document_id = ${refsDoc}`;
-      expect(refs).toEqual([{ uri: "s3://b/refslock/page-1.png", active: true }]);
+      expect(refs).toEqual([{ uri: "s3://b/lock-u1/refslock-run/page-1.png", active: true }]);
     } finally {
       await pages`rollback`.catch(() => undefined);
       pages.release();
@@ -79,8 +79,8 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
   }, 30_000);
 
   it("a start racing another writer of the same slot keeps the winner's file and records nothing stale (REPRO-C)", async () => {
-    const reconciled = "s3://b/refslock/canonical-reconciled.json";
-    const stale = "s3://b/refslock/canonical.json";
+    const reconciled = "s3://b/lock-u1/refslock-run/canonical-reconciled.json";
+    const stale = "s3://b/lock-u1/refslock-run/canonical.json";
     const state = WorkflowState.create(await store.loadRun(refsRun), []);
     await store.hydrateState(state);
     state.artifactLedger.record(`${refsDoc}:canonical-document`, stale);
@@ -105,8 +105,8 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
   }, 30_000);
 
   it("a superseded attempt's late checkpoint writes no slot and reactivates nothing, and still commits (R15 HIGH-2)", async () => {
-    const unredacted = "s3://b/refslock/canonical/doc-s1.json";
-    const redacted = "s3://b/refslock/canonical-redacted/doc-s1.json";
+    const unredacted = "s3://b/lock-u1/refslock-run/canonical/doc-s1.json";
+    const redacted = "s3://b/lock-u1/refslock-run/canonical-redacted/doc-s1.json";
     const slot = `${refsDoc}:pii-canonical`;
     const [{ execution_generation: before }] = await pg<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id = ${refsRun}`;
     const attempt = async (generation: string, uri: string) => {
@@ -144,7 +144,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
   it("a document delete racing a checkpoint that overwrites its slot never deadlocks (R15 detail MED-1)", async () => {
     const [{ execution_generation: generation }] = await pg<{ execution_generation: string | null }[]>`select execution_generation from project_runs where id = ${refsRun}`;
     const slot = `${refsDoc}:canonical-document`;
-    await pg`select write_run_artifacts(${refsRun}, ${pg.json({ [slot]: "s3://b/refslock/v1.json" })}::jsonb, false, true, ${generation})`;
+    await pg`select write_run_artifacts(${refsRun}, ${pg.json({ [slot]: "s3://b/lock-u1/refslock-run/v1.json" })}::jsonb, false, true, ${generation})`;
     const deleter = await pg.reserve();
     const writer = await pg.reserve();
     try {
@@ -155,7 +155,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
       // The overwrite (deactivate v1, record v2) waits on the document before it touches any reference row.
       await writer`begin`;
       await writer`set local lock_timeout = '10s'`;
-      const write = writer`select write_run_artifacts(${refsRun}, ${pg.json({ [slot]: "s3://b/refslock/v2.json" })}::jsonb, false, true, ${generation})`
+      const write = writer`select write_run_artifacts(${refsRun}, ${pg.json({ [slot]: "s3://b/lock-u1/refslock-run/v2.json" })}::jsonb, false, true, ${generation})`
         .then(() => "done", (error: { code?: string }) => error.code ?? "error");
       expect(await Promise.race([write, new Promise<string>((resolve) => setTimeout(() => resolve("waiting"), 500))])).toBe("waiting");
       const deleted = await deleter`delete from documents where id = ${refsDoc}`.then(() => "done", (error: { code?: string }) => error.code ?? "error");
@@ -176,7 +176,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
 
   it("a superseded attempt's late stage completion or failure writes no stage output and no reference (R16 HIGH-1)", async () => {
     const before = await generationOf();
-    const unredacted = "s3://b/refslock/stage/extract-unredacted.md";
+    const unredacted = "s3://b/lock-u1/refslock-run/stage/extract-unredacted.md";
     const attempt = async (generation: string) => {
       const state = WorkflowState.create(await store.loadRun(refsRun), [await store.loadDocument(refsDoc, { runId: refsRun })]);
       state.executionGeneration = generation;
@@ -191,7 +191,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
       await pg`update project_runs set execution_generation = 'gen-2', status = 'completed', stage = 'completed' where id = ${refsRun}`;
       const complete = await store.completeDocumentStage(late, refsDoc, "extract-markdown", unredacted, {})
         .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
-      const fail = await store.failDocumentStage(late, refsDoc, "pii-detect", "late failure", "s3://b/refslock/stage/pii.json")
+      const fail = await store.failDocumentStage(late, refsDoc, "pii-detect", "late failure", "s3://b/lock-u1/refslock-run/stage/pii.json")
         .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
       const index = await store.completeDocumentStage(late, refsDoc, "index", "", {})
         .then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
@@ -214,7 +214,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
 
   it("a stage start, completion or failure racing an uncommitted generation rotation waits for it and writes nothing (R17 MED-1)", async () => {
     const before = await generationOf();
-    const unredacted = "s3://b/refslock/stage/racing-unredacted.md";
+    const unredacted = "s3://b/lock-u1/refslock-run/stage/racing-unredacted.md";
     try {
       await pg`update project_runs set execution_generation = 'gen-1' where id = ${refsRun}`;
       const late = WorkflowState.create(await store.loadRun(refsRun), [await store.loadDocument(refsDoc, { runId: refsRun })]);
@@ -262,7 +262,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
         await pg`update project_runs set status = ${status}, control_state = ${control} where id = ${refsRun}`;
         const outcome = (write: () => Promise<void>) => write().then(() => "wrote", (error: unknown) => error instanceof StaleExecutionError ? "stale" : String(error));
         expect({
-          complete: await outcome(() => store.completeDocumentStage(state, refsDoc, "extract-markdown", "s3://b/refslock/stage/v1.md", {})),
+          complete: await outcome(() => store.completeDocumentStage(state, refsDoc, "extract-markdown", "s3://b/lock-u1/refslock-run/stage/v1.md", {})),
           fail: await outcome(() => store.failDocumentStage(state, refsDoc, "extract-markdown", "late", undefined)),
           start: await outcome(() => store.startDocumentStage(state, refsDoc, "pii-detect")),
         }).toEqual({ complete: "stale", fail: "stale", start: "stale" });
@@ -283,7 +283,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
       late.executionGeneration = "gen-1";
       late.stage = "pii-detect";
       await pg`insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, artifact_uri, started_at, completed_at, updated_at)
-        values (${refsRun}, ${refsDoc}, 'pii-detect', 'completed', 1, 's3://b/refslock/stage/pii.json', now(), now(), now())`;
+        values (${refsRun}, ${refsDoc}, 'pii-detect', 'completed', 1, 's3://b/lock-u1/refslock-run/stage/pii.json', now(), now(), now())`;
       await pg`update documents set status = 'pii_blocked' where id = ${refsDoc}`;
       for (const [generation, status] of [["gen-1", "completed"], ["gen-2", "completed"]] as const) {
         // The same execution after the run completed, then a superseded one after a rotation.
@@ -293,7 +293,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
         expect(started).toBe("stale");
       }
       expect(await pg`select status, artifact_uri from document_run_stage_states where run_id = ${refsRun} and stage_name = 'pii-detect'`)
-        .toEqual([{ status: "completed", artifact_uri: "s3://b/refslock/stage/pii.json" }]);
+        .toEqual([{ status: "completed", artifact_uri: "s3://b/lock-u1/refslock-run/stage/pii.json" }]);
       expect(await pg`select status from documents where id = ${refsDoc}`).toEqual([{ status: "pii_blocked" }]);
       expect(await pg`select active from document_artifact_refs where document_id = ${refsDoc}`).toEqual([{ active: true }]);
     } finally {
@@ -315,7 +315,7 @@ describe.skipIf(!url)("artifact writer under real concurrency", () => {
           values (${id}, ${`${refsPrefix}-org`}, 'lock-u1', ${`${refsPrefix}-ws`}, ${refsRun}, 'a.pdf', 'application/pdf', ${`k/${id}`}, 'processing', 1)`;
       }
       const generation = await generationOf();
-      const slots = { [`${refsDocA}:canonical-document`]: "s3://b/refslock/a.json", [`${refsDocB}:canonical-document`]: "s3://b/refslock/b.json" };
+      const slots = { [`${refsDocA}:canonical-document`]: "s3://b/lock-u1/refslock-run/a.json", [`${refsDocB}:canonical-document`]: "s3://b/lock-u1/refslock-run/b.json" };
       const deleter = await pg.reserve();
       const writer = await pg.reserve();
       try {
