@@ -1696,7 +1696,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       insert into project_runs (monthly_reservation_cents, id, org_id, user_id, project_id, kind, status, stage, pipeline, total_documents, execution_generation, created_at, artifacts_purged_at)
       values
         (100, 'r11_purged', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'g11p', now() - interval '7 days', now() - interval '1 day'),
-        (100, 'r11_new', 'o1', 'u1', 'p_ret', 'upload', 'completed', 'completed', '{}', 1, 'g11n', now(), null)
+        (100, 'r11_new', 'o1', 'u1', 'p_ret', 'upload', 'processing', 'extract', '{}', 1, 'g11n', now(), null)
     `;
     await sql`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count, superseded_at, superseded_by_document_id, source_materialization_blocked)
@@ -1987,7 +1987,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       values
         (100, 'r12_pop', 'o1', 'u1', 'p12_ret', 'upload', 'completed', 'completed', '{}'::jsonb, 1, 'g12pop', now() - interval '6 days', now() - interval '6 days', now() - interval '6 days'),
         (100, 'r12_empty', 'o1', 'u1', 'p12_ret', 'upload', 'completed', 'completed', '{}'::jsonb, 0, 'g12emp', now() - interval '5 days', now() - interval '5 days', now() - interval '5 days'),
-        (100, 'r12_live', 'o1', 'u1', 'p12_ret', 'upload', 'completed', 'completed', '{}'::jsonb, 0, 'g12liv', now(), now(), now())
+        (100, 'r12_live', 'o1', 'u1', 'p12_ret', 'upload', 'processing', 'extract', '{}'::jsonb, 0, 'g12liv', now(), now(), null)
     `;
     await sql`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
@@ -4709,7 +4709,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         ('d28-rescan', 'o2', 'u2', 'p2', 'r27_pii_act', 'rescan.pdf', 'application/pdf', 'u2/r27_pii_act/raw/rescan.pdf', 'processing', 1),
         ('d29-fp-comp', 'o2', 'u2', 'p2', 'r27_pii_act', 'fp.pdf', 'application/pdf', 'u2/r27_pii_act/raw/fp.pdf', 'completed', 1),
         ('d29-ord-comp', 'o2', 'u2', 'p2', 'r27_pii_act', 'ord.pdf', 'application/pdf', 'u2/r27_pii_act/raw/ord.pdf', 'completed', 1),
-        ('d28-0169', 'o2', 'u2', 'p2', 'r_done', 'legacy0169.pdf', 'application/pdf', 'u2/r_done/raw/legacy0169.pdf', 'completed', 1)
+        ('d28-0169', 'o2', 'u2', 'p2', 'r27_pii_act', 'legacy0169.pdf', 'application/pdf', 'u2/r27_pii_act/raw/legacy0169.pdf', 'completed', 1)
     `;
     await sql`
       insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, indexing_mode, page_count)
@@ -4729,16 +4729,16 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
     await sql`
       insert into document_summary_trees (document_id, org_id, project_id, run_id, status, build_generation)
       values
-        ('d_done', 'o2', 'p2', 'r_done', 'ready', 2),
-        ('d28-0169', 'o2', 'p2', 'r_done', 'ready', 1)
+        ('d_done', 'o1', 'p1', 'r_done', 'ready', 2),
+        ('d28-0169', 'o2', 'p2', 'r27_pii_act', 'ready', 1)
       on conflict (document_id) do update set status = 'ready', build_generation = excluded.build_generation
     `;
     await sql`
       insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
       values
         (
-          'summary_tree_document', 'o2', 'o2|p2|d_done',
-          '{"projectId":"p2","documentId":"d_done","generation":1,"spaces":[{"embeddingModel":"m1","dimension":4}],"artifactRoots":["u2/r_done/summary-tree/d_done"]}'::jsonb,
+          'summary_tree_document', 'o1', 'o1|p1|d_done',
+          '{"projectId":"p1","documentId":"d_done","generation":1,"spaces":[{"embeddingModel":"m1","dimension":4}],"artifactRoots":["u1/r_done/summary-tree/d_done"]}'::jsonb,
           'document_corrected', now() + interval '1 hour'
         ),
         (
@@ -4770,6 +4770,17 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await ledger27.startDocumentStage(rescanState!, "d28-rescan", "pii-detect", { reopenCompleted: true });
       rescanState!.setStageAttemptToken("d29-fp-comp", "pii-detect", "tok-fp-1");
       await ledger27.startDocumentStage(rescanState!, "d29-fp-comp", "pii-detect", { reopenCompleted: true });
+      // Architect R29 HIGH 1: Interrupted first-pass rescan (status='processing', attempts=2, stats.firstPass still set)
+      // can be retried cleanly by a subsequent activity under docslurp_worker, and once completed (clearing firstPass)
+      // cannot be reopened again!
+      const retryState = await loadRunState(ledger27, "r27_pii_act");
+      expect(retryState).not.toBeNull();
+      retryState!.executionGeneration = "gen-27-pii";
+      await ledger27.startDocumentStage(retryState!, "d29-fp-comp", "pii-detect");
+      await ledger27.completeDocumentStage(retryState!, "d29-fp-comp", "pii-detect", "s3://b/u2/r27_pii_act/pii/d29-fp-comp/detections.json", {});
+      await expect(
+        ledger27.startDocumentStage(retryState!, "d29-fp-comp", "pii-detect", { reopenCompleted: true }),
+      ).rejects.toMatchObject({ code: "55000" });
       // Ordinary completed document (without stats.firstPass) on the SAME active run remains refused (55000):
       rescanState!.setStageAttemptToken("d29-ord-comp", "pii-detect", "tok-ord-1");
       await expect(
@@ -4821,7 +4832,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         tx.savepoint((sp) => sp`
           update storage_cleanup_queue
           set payload = jsonb_set(payload, '{generation}', '999999'::jsonb)
-          where kind = 'summary_tree_document' and target = 'o2|p2|d_done'
+          where kind = 'summary_tree_document' and target = 'o1|p1|d_done'
         `),
       ).rejects.toMatchObject({ code: "55000" });
       // R26-B2 / R27 HIGH 2: Worker attempt to inject generation: 0 onto unconditional row is stripped (stays unconditional):
@@ -4841,14 +4852,14 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         tx.savepoint((sp) => sp`
           update storage_cleanup_queue
           set payload = jsonb_set(payload, '{artifactRoots}', '[]'::jsonb)
-          where kind = 'summary_tree_document' and target = 'o2|p2|d_done'
+          where kind = 'summary_tree_document' and target = 'o1|p1|d_done'
         `),
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
         tx.savepoint((sp) => sp`
           update storage_cleanup_queue
           set payload = jsonb_set(payload, '{spaces}', '[]'::jsonb)
-          where kind = 'summary_tree_document' and target = 'o2|p2|d_done'
+          where kind = 'summary_tree_document' and target = 'o1|p1|d_done'
         `),
       ).rejects.toMatchObject({ code: "55000" });
       // R26-B2: Cannot append malformed-format org-owned string to artifactRoots:
@@ -4909,19 +4920,19 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       await expect(
         tx.savepoint((sp) => sp`
           insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
-          values ('summary_tree_document', 'o2', 'o2|p2|d_done', '{"projectId":"p2","documentId":"d_done"}'::jsonb, 'forged')
+          values ('summary_tree_document', 'o1', 'o1|p1|d_done', '{"projectId":"p1","documentId":"d_done"}'::jsonb, 'forged')
         `),
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
         tx.savepoint((sp) => sp`
           insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
-          values ('summary_tree_document', 'o2', 'o2|p2|d_done', '{"projectId":"p2","documentId":"d_done","generation":999999}'::jsonb, 'forged')
+          values ('summary_tree_document', 'o1', 'o1|p1|d_done', '{"projectId":"p1","documentId":"d_done","generation":999999}'::jsonb, 'forged')
         `),
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
         tx.savepoint((sp) => sp`
           insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
-          values ('summary_tree_document', 'o2', 'o2|p2|d_done', '{"projectId":"p2","documentId":"d_done","generation":2}'::jsonb, 'forged')
+          values ('summary_tree_document', 'o1', 'o1|p1|d_done', '{"projectId":"p1","documentId":"d_done","generation":2}'::jsonb, 'forged')
         `),
       ).rejects.toMatchObject({ code: "55000" });
       await expect(
@@ -4930,6 +4941,60 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
           values ('summary_tree_document', 'o2', 'o2|p2|d29-poison', '{"projectId":"p2","documentId":"d29-poison","artifactWatch":true,"artifactRoots":["u2/r_done/summary-tree/d29-poison"]}'::jsonb, 'summary_tree_artifact_watch', now() + interval '1 day')
         `),
       ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R29 BLOCKER 1: Worker cannot bounce terminal project_runs.status to cancelled/arbitrary string:
+      await expect(
+        tx.savepoint((sp) => sp`update project_runs set status = 'cancelled' where id = 'r_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update project_runs set status = 'bogus' where id = 'r_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R29 BLOCKER 2: Worker cannot insert completed pii-detect, insert docs onto terminal run,
+      // stamp stats.firstPass on non-full/completed doc, or poison metadata.pii on completed non-PII doc:
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into document_run_stage_states (run_id, document_id, stage_name, status, attempts, stats)
+          values ('r27_pii_act', 'd29-vis-blk', 'pii-detect', 'completed', 1, '{"firstPass":{}}'::jsonb)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+          values ('d30-term-ins', 'o2', 'u2', 'p2', 'r_done', 'term.pdf', 'application/pdf', 'u2/r_done/raw/term.pdf', 'processing', 1)
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set metadata = '{"pii":{"blocked":true,"redacted":true}}'::jsonb where id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Adversarial R29 BLOCKER 3 + 3F-4 + 3F-3:
+      // * Worker cannot toggle archived_at on non-superseded doc, tamper with live ready document_summary_trees,
+      //   delete live non-expired document_summary_trees, or insert mismatched projectId on summary_tree_document;
+      // * Explicit stale generation (1 < build_generation 2) on conflict merge still passes (3F-3).
+      await expect(
+        tx.savepoint((sp) => sp`update documents set archived_at = now() where id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update document_summary_trees set status = 'partial' where document_id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update document_summary_trees set build_generation = 999999 where document_id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update document_summary_trees set error = 'pii-withheld', status = 'partial' where document_id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`delete from document_summary_trees where document_id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+          values ('summary_tree_document', 'o1', 'o1|p_fake|d_done', '{"projectId":"p_fake","documentId":"d_done","generation":0}'::jsonb, 'forged')
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await tx.savepoint((sp) => sp`
+        insert into storage_cleanup_queue (kind, org_id, target, payload, reason)
+        values ('summary_tree_document', 'o1', 'o1|p1|d_done', '{"projectId":"p1","documentId":"d_done","generation":1,"artifactRoots":["u1/r_done/summary-tree/d_done"]}'::jsonb, 'stale_retry')
+        on conflict (kind, target) do update set reason = excluded.reason
+      `);
     });
     // Adversarial R28 BLOCKER 3 (3B + 3D): null generation & null spaces on pre-existing owner-seeded row
     // strip generation (staying unconditional) and do not crash with 22023 scalar error on worker UPDATE!
@@ -4955,7 +5020,7 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
       `;
       expect(nullGenRow?.has_gen).toBe(false);
     });
-    await sql`delete from storage_cleanup_queue where target in ('o2|p2|d_done', 'o2|p2|d27_nogen', 'o2|p2|d28-0169', 'o2|p2|d29-nullgen')`;
+    await sql`delete from storage_cleanup_queue where target in ('o1|p1|d_done', 'o2|p2|d27_nogen', 'o2|p2|d28-0169', 'o2|p2|d29-nullgen')`;
     await sql`delete from document_summary_trees where document_id in ('d_done', 'd28-0169')`;
     await sql`delete from documents where id in ('d27_comp', 'd27_n1_comp', 'd27_pii_blk', 'd27_pii_proc', 'd28-rescan', 'd29-fp-comp', 'd29-ord-comp', 'd29-vis-blk', 'd28-0169')`;
     await sql`delete from project_runs where id in ('r27_comp', 'r27_n1_comp', 'r27_pii_act')`;
