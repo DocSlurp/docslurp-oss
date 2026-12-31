@@ -1,3 +1,5 @@
+import path from "node:path";
+import { pathToFileURL } from "node:url";
 import type { PGlite } from "@electric-sql/pglite";
 import type { PGLiteSocketServer } from "@electric-sql/pglite-socket";
 import postgres from "postgres";
@@ -10,8 +12,6 @@ import {
   runBriefTextSha256,
 } from "@docslurp/shared";
 
-import { reconcileRoleGrants } from "../../../server/db/roles.mjs";
-import { briefChunkIndexState, ensureBriefChunkIndex } from "../../../server/db/run-brief-chunk-index.mjs";
 import { adoptBackfillDocuments } from "../deferred/backfill-adoption.js";
 import { DocumentOutOfScopeError } from "./missing-document.js";
 import { StaleExecutionError } from "./execution-ownership.js";
@@ -44,6 +44,18 @@ import {
 } from "../summary-tree/state-store.js";
 import { applyMigration, createMigratedDatabase } from "../test/migrated-db.js";
 import { serveOnRandomPort } from "../test/migrated-postgres.js";
+
+// server/db is outside the worker package: load it at run time so the worker's own build, which compiles src/**, never
+// resolves a server path (the worker image has no server/).
+/* eslint-disable @typescript-eslint/no-explicit-any */
+const serverDb = async (file: string): Promise<any> =>
+  import(/* @vite-ignore */ pathToFileURL(path.resolve(import.meta.dirname, "../../../server/db", file)).href);
+const { reconcileRoleGrants } = (await serverDb("roles.mjs")) as { reconcileRoleGrants: (client: any, options?: any) => Promise<unknown> };
+const { briefChunkIndexState, ensureBriefChunkIndex } = (await serverDb("run-brief-chunk-index.mjs")) as {
+  briefChunkIndexState: (client: any) => Promise<{ state: string; keys?: any }>;
+  ensureBriefChunkIndex: (client: any, options?: any) => Promise<unknown>;
+};
+/* eslint-enable @typescript-eslint/no-explicit-any */
 
 let db: PGlite;
 let server: PGLiteSocketServer;
