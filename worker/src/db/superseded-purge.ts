@@ -1885,6 +1885,15 @@ async function removeDocumentSummaryTree(
     if (!safe) throw new Error(`Refusing unsafe summary tree artifact folder: ${row.target}`);
     roots.add(safe);
   }
+  if (roots.size > 0) {
+    const foreignRoots = await findForeignOwnedCleanupKeys(
+      client,
+      [...roots].map((root) => ({ key: `${root}/x`, orgId })),
+    );
+    if (foreignRoots.size > 0) {
+      throw new Error(`Refusing cross-organization summary tree artifact folder: ${row.target}`);
+    }
+  }
   if (doc) {
     for (const space of await client<{ embedding_model: string; dimension: number }[]>`
       select embedding_model, dimension from vector_indexes where document_id = ${documentId} and backend = 'lancedb'
@@ -3051,7 +3060,7 @@ export async function drainStorageCleanupQueue(
         const [row] = await client<StorageCleanupRow[]>`
           select id::text, kind, org_id, target, payload, artifact_uris, reason, prefix_authorized
           from storage_cleanup_queue
-          where (attempts < 10 or kind = 'upload_original' or (kind = 'summary_tree_document' and payload->>'artifactWatch' = 'true')) and not_before <= now()
+          where (attempts < 10 or kind = 'upload_original' or (kind = 'summary_tree_document' and payload->'artifactWatch' = 'true'::jsonb)) and not_before <= now()
             and id::text <> all(${client.array(failedIds)}::text[])
           order by created_at, id
           limit 1
@@ -3203,12 +3212,26 @@ export async function drainStorageCleanupQueue(
           }
         } else if (row.kind === "doppler_folder") {
           // An earlier run's figure folder of a document whose figures moved to a newer run (document-asset-ledger.ts).
-          // Re-checked here: the folder must be exactly `<root>/doppler/<document>/`, not the document's current run's
-          // folder, and no ledger row may still vouch for a key under it. A folder that is still in use waits a day.
+          // Re-checked here: the folder must be exactly `<root>/doppler/<document>/`, owned by `row.org_id`,
+          // not the document's current run's folder, and no ledger row may still vouch for a key under it.
+          const orgId = row.org_id?.trim() ?? "";
           const documentId = typeof row.payload.documentId === "string" ? row.payload.documentId : "";
-          if (!/^[A-Za-z0-9-]{1,64}$/.test(documentId) || !row.target.endsWith(`/doppler/${documentId}/`) || row.target.includes("..") ||
+          if (!SAFE_ID.test(orgId) || !/^[A-Za-z0-9-]{1,64}$/.test(documentId) || !row.target.endsWith(`/doppler/${documentId}/`) || row.target.includes("..") ||
               row.target.startsWith("/") || row.target.includes("//")) {
             throw new Error(`Refusing unsafe figure folder: ${row.target}`);
+          }
+          const [docOwner] = await client<{ org_id: string | null }[]>`
+            select coalesce(d.org_id, p.org_id) as org_id
+            from documents d
+            left join projects p on p.id = d.project_id
+            where d.id = ${documentId}
+          `;
+          if (docOwner && docOwner.org_id !== orgId) {
+            throw new Error(`Refusing cross-organization figure folder: ${row.target}`);
+          }
+          const foreignDoppler = await findForeignOwnedCleanupKeys(client, [{ key: `${row.target}x`, orgId }]);
+          if (foreignDoppler.size > 0) {
+            throw new Error(`Refusing cross-organization figure folder: ${row.target}`);
           }
           const [inUse] = await client`
             select 1 from document_assets where document_id = ${documentId} and storage_key like ${`${row.target.replace(/[\\%_]/g, (c) => `\\${c}`)}%`}
@@ -3237,6 +3260,11 @@ export async function drainStorageCleanupQueue(
               || row.target !== `${orgId}|${projectId}|${documentId}|artifact-watch`) throw new Error("Refusing malformed summary tree artifact watch");
             const roots = Array.isArray(row.payload.artifactRoots) ? row.payload.artifactRoots : [];
             if (roots.length === 0 || roots.some((root) => !safeSummaryTreeArtifactRoot(root, documentId))) throw new Error("Refusing unsafe summary tree artifact watch roots");
+            const foreignWatchRoots = await findForeignOwnedCleanupKeys(
+              client,
+              (roots as string[]).map((root) => ({ key: `${root}/x`, orgId })),
+            );
+            if (foreignWatchRoots.size > 0) throw new Error("Refusing cross-organization summary tree artifact watch roots");
             const [doc] = await client<{ org_id: string; project_id: string; withdrawn: boolean }[]>`
               select d.org_id, d.project_id,
                 (d.purged_at is not null or coalesce((d.metadata->'pii'->>'blocked')::boolean, false)
@@ -3267,12 +3295,15 @@ export async function drainStorageCleanupQueue(
         } else {
           // Queued before projects had their own databases (migration 0082 marks them):
           // a deleted org's org-level tables, dropped with their legacy names.
+          // Matches `droppedTables` eligibility (requireProjectId = false) so existing production
+          // `data-deletion.ts` outbox rows (`{ uri, table }`, without `projectId`) drain cleanly;
+          // direct worker INSERT and payload UPDATE on `vector_table` are blocked in PostgreSQL.
           const locations = row.payload.legacyLayout === true
             ? legacyLocationsFor(options.lancedbRoot, row.org_id ?? "", row.payload)
             : [resolveVectorLocation(options.lancedbRoot, row.org_id ?? "", payloadProjectId(row.payload), {
                 ...(row.payload as VectorTarget),
                 backend: "lancedb",
-              }, true)];
+              }, false)];
           if (locations.length === 0 || locations.some((location) => !location)) throw new Error(`Unresolvable vector table: ${row.target}`);
           for (const location of locations as VectorLocation[]) {
             await dropVectorTable(location);
@@ -3293,7 +3324,7 @@ export async function drainStorageCleanupQueue(
           update storage_cleanup_queue
           set attempts = attempts + 1, last_error = ${message.slice(0, 2000)},
             not_before = case when kind = 'upload_original' and ${message === 'Original upload ownership cannot be verified'} then 'infinity'::timestamptz
-              when kind = 'upload_original' or payload->>'artifactWatch' = 'true' then now() + interval '1 hour' else not_before end
+              when kind = 'upload_original' or payload->'artifactWatch' = 'true'::jsonb then now() + interval '1 hour' else not_before end
           where id = ${row.id}
           returning attempts
         `.catch(() => []);

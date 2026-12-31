@@ -4033,6 +4033,16 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         `),
       ).rejects.toMatchObject({ code: "55000" });
     });
+    const [r25WatchRow] = await sql<{ watch: unknown; roots: string[] }[]>`
+      select payload->'artifactWatch' as watch,
+        array(select jsonb_array_elements_text(payload->'artifactRoots') order by 1) as roots
+      from storage_cleanup_queue
+      where kind = 'summary_tree_document' and target = 'o1|p1|d1|artifact-watch'
+    `;
+    expect(r25WatchRow).toEqual({
+      watch: true,
+      roots: ["u1/r1/summary-tree/d1-a", "u1/r1/summary-tree/d1-b"],
+    });
     const [r25SummaryCleanup] = await sql<{ reason: string; roots: string[] }[]>`
       select reason, array(select jsonb_array_elements_text(payload->'artifactRoots') order by 1) as roots
       from storage_cleanup_queue
@@ -4187,6 +4197,195 @@ describe("run-brief-ledger, DB integrity triggers & RBAC", () => {
         tx.savepoint((sp) => sp`update documents set status = 'processing' where id = 'd_done'`),
       ).rejects.toMatchObject({ code: "55000" });
     });
+
+    // 7o. Round 26 regressions (Architect R25 #1/#2 + Perf R25 #1 + Adversarial R25-B1/B2/B3):
+    //     - Architect R25 #1: Production data-deletion.ts outbox `vector_table` row (`{ uri, table }` without `projectId`)
+    //       drains cleanly under `docslurp_worker`, while cross-org URI fails closed.
+    const r26OutboxUri = VectorNamespaceManager.getEmbeddingLocation("/tmp/lancedb", "o1", "p1", "mvidia-outbox", 4).uri;
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+      values (
+        'vector_table', 'o1', ${`${r26OutboxUri}#chunks`},
+        ${sql.json({ uri: r26OutboxUri, table: "chunks" })}::jsonb,
+        'project_deleted', now()
+      )
+    `;
+    const r26DroppedTables: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      const r26VtRes = await drainStorageCleanupQueue(
+        sql as never,
+        { bucket: "b", listKeys: async () => ({ keys: [] }), deleteKeys: async () => {} },
+        {
+          graceSeconds: 0,
+          batchSize: 5,
+          deleteSources: false,
+          lancedbRoot: "/tmp/lancedb",
+          dropVectorTable: async (loc) => { r26DroppedTables.push(`${loc.uri}#${loc.table}`); },
+        },
+      );
+      expect(r26VtRes.purged).toBe(1);
+      expect(r26VtRes.failed).toBe(0);
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r26DroppedTables).toEqual([`${r26OutboxUri}#chunks`]);
+
+    //     - Architect R25 #2 & Adversarial R25-B2: JSONB type safety for `artifactWatch`, append-only `artifactRoots`/`spaces`,
+    //       non-decreasing `generation`, and frozen watch non-root keys.
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+      values
+        (
+          'summary_tree_document', 'o1', 'o1|p1|d26_st',
+          '{"projectId":"p1","documentId":"d26_st","generation":2,"spaces":[{"embeddingModel":"m","dimension":4}],"artifactRoots":["u1/r1/summary-tree/d26_st"]}'::jsonb,
+          'pii_withheld', now() + interval '1 hour'
+        ),
+        (
+          'summary_tree_document', 'o1', 'o1|p1|d26_watch|artifact-watch',
+          '{"projectId":"p1","documentId":"d26_watch","artifactWatch":true,"artifactRoots":["u1/r1/summary-tree/d26_watch"]}'::jsonb,
+          'summary_tree_artifact_watch', now() + interval '1 day'
+        )
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // String "true" does NOT earn the 1-day watch window on INSERT:
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values (
+            'summary_tree_document', 'o1', 'o1|p1|d26_strwatch',
+            '{"projectId":"p1","documentId":"d26_strwatch","artifactWatch":"true","artifactRoots":["u1/r1/summary-tree/d26_strwatch"]}'::jsonb,
+            'document_gone', now() + interval '12 hours'
+          )
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Flipping boolean true -> string "true" on UPDATE rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = jsonb_set(payload, '{artifactWatch}', '"true"'::jsonb)
+          where kind = 'summary_tree_document' and target = 'o1|p1|d26_watch|artifact-watch'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Wiping spaces or artifactRoots on non-watch summary_tree_document rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = jsonb_set(payload, '{spaces}', '[]'::jsonb)
+          where kind = 'summary_tree_document' and target = 'o1|p1|d26_st'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = jsonb_set(payload, '{artifactRoots}', '[]'::jsonb)
+          where kind = 'summary_tree_document' and target = 'o1|p1|d26_st'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Stripping or lowering generation on non-watch summary_tree_document rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = payload - 'generation'
+          where kind = 'summary_tree_document' and target = 'o1|p1|d26_st'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = jsonb_set(payload, '{generation}', '1'::jsonb)
+          where kind = 'summary_tree_document' and target = 'o1|p1|d26_st'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Overwriting watch artifactRoots (removing existing root) rejected:
+      await expect(
+        tx.savepoint((sp) => sp`
+          update storage_cleanup_queue
+          set payload = jsonb_set(payload, '{artifactRoots}', '["u1/r1/summary-tree/bogus"]'::jsonb)
+          where kind = 'summary_tree_document' and target = 'o1|p1|d26_watch|artifact-watch'
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+
+      //     - Adversarial R25-B3: Cross-org doppler_folder and summary_tree_document artifactRoots rejected on worker INSERT:
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values ('doppler_folder', 'o1', 'u2/r_other/doppler/d_other/', '{"documentId":"d_other"}'::jsonb, 'doppler_superseded', now())
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`
+          insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+          values (
+            'summary_tree_document', 'o1', 'o1|p1|d26_xorg',
+            '{"projectId":"p1","documentId":"d26_xorg","artifactRoots":["u2/r_other/summary-tree/d26_xorg"]}'::jsonb,
+            'document_gone', now()
+          )
+        `),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`
+      delete from storage_cleanup_queue
+      where target in ('o1|p1|d26_st', 'o1|p1|d26_watch|artifact-watch')
+    `;
+
+    //     - Adversarial R25-B3 drain-time defense-in-depth: even an owner-seeded cross-org doppler_folder fails closed without deleting S3.
+    await sql`
+      insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before)
+      values ('doppler_folder', 'o1', 'u2/r_other/doppler/d_other/', '{"documentId":"d_other"}'::jsonb, 'doppler_superseded', now())
+    `;
+    const r26XorgDopplerDeleted: string[] = [];
+    await sql`set role docslurp_worker`;
+    try {
+      const r26DopRes = await drainStorageCleanupQueue(
+        sql as never,
+        {
+          bucket: "b",
+          listKeys: async () => ({ keys: ["u2/r_other/doppler/d_other/fig1.png"] }),
+          deleteKeys: async (keys) => { r26XorgDopplerDeleted.push(...keys); },
+        },
+        { graceSeconds: 0, batchSize: 5, deleteSources: true, lancedbRoot: "/tmp/lancedb" },
+      );
+      expect(r26DopRes.failed).toBe(1);
+    } finally {
+      await sql`reset role`;
+    }
+    expect(r26XorgDopplerDeleted).toEqual([]);
+    await sql`delete from storage_cleanup_queue where target = 'u2/r_other/doppler/d_other/'`;
+
+    //     - Adversarial R25-B1: Worker document status state-machine guards block intermediate-state bypasses and terminal-run completion/PII lifts.
+    await sql`
+      insert into documents (id, org_id, user_id, project_id, run_id, filename, mime_type, source_key, status, page_count)
+      values
+        ('d26_fail', 'o2', 'u2', 'p2', 'r_done', 'fail.pdf', 'application/pdf', 'u2/r_done/raw/fail.pdf', 'failed', 1),
+        ('d26_pii', 'o2', 'u2', 'p2', 'r_done', 'pii.pdf', 'application/pdf', 'u2/r_done/raw/pii.pdf', 'pii_blocked', 1)
+    `;
+    await sql.begin(async (tx) => {
+      await tx`set local role docslurp_worker`;
+      // Cannot transition completed -> failed, extract, or pii_blocked without blocked PII metadata:
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'failed' where id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'extract' where id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'pii_blocked' where id = 'd_done'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      // Cannot transition failed or pii_blocked directly to completed, nor lift pii_blocked on a terminal run:
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'completed' where id = 'd26_fail'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'completed' where id = 'd26_pii'`),
+      ).rejects.toMatchObject({ code: "55000" });
+      await expect(
+        tx.savepoint((sp) => sp`update documents set status = 'processing' where id = 'd26_pii'`),
+      ).rejects.toMatchObject({ code: "55000" });
+    });
+    await sql`delete from documents where id in ('d26_fail', 'd26_pii')`;
+    await sql`delete from document_cleanup_queue where document_id in ('d26_fail', 'd26_pii')`;
   }, 60_000);
 
   it("preserves full accounting tuples on dispatched and ambiguous attempts across run and project deletion", async () => {
