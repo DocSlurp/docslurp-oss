@@ -29,7 +29,7 @@ import type { OcrDocumentPage } from "./read-document.js";
 import { loadPageRead, pageReadReusePrefix, savePageRead, type PageReadBinding, type StoredPageReadOutcome } from "./page-read-reuse.js";
 import {
   autoScanReaderAllows, checkedPng, ocrPageReaderMaxPages, ocrPageReaderOrgDailyMaxCostCents,
-  OCR_PAGE_READER_METRIC, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider,
+  OCR_PAGE_READER_METRIC, pageReaderCostCapPagesRemaining, pageReaderOrgHasHeadroom, pageReaderPagesRemaining, readPageImagesWithProvider,
   type PageImageInput,
   pageReaderImageBounds,
 } from "./page-reader.js";
@@ -153,7 +153,17 @@ export async function readAutoPdfScanBatch(args: {
   async function readFreshPages(pages: number[]): Promise<void> {
     const maxPages = ocrPageReaderMaxPages();
     const orgDailyMaxCostCents = ocrPageReaderOrgDailyMaxCostCents();
-    const readerPages = pages.slice(0, pageReaderPagesRemaining(state.usageLedger, document.id, maxPages));
+    // A cost-capped run is offered only the pages its remaining spend pays for (the reader's own clamp, read here ahead
+    // of the organization headroom check, the warm gate, which can reserve a paid start, and the renders). With none
+    // funded nothing below runs: every page keeps the recogniser's read.
+    const funded = pageReaderCostCapPagesRemaining(state, OCR_PAGE_READER_METRIC);
+    const budgeted = pages.slice(0, pageReaderPagesRemaining(state.usageLedger, document.id, maxPages));
+    if (budgeted.length > funded) {
+      recordPageEscalation("ocr-page-reader", "cost-cap", budgeted.length - funded);
+      console.warn(`${logTag} cost cap document=${document.id}: ${budgeted.length - funded} of ${budgeted.length} pages keep the recogniser`);
+    }
+    if (funded <= 0) return;
+    const readerPages = budgeted.slice(0, funded);
     // An evaluation scope may lower the threshold for this route alone (autoScanPageReaderWarmMinPages).
     const policy = pageReaderWarmPolicy(provider!);
     const warm = policy ? { minPages: autoScanPageReaderWarmMinPages() ?? policy.minPages } : null;

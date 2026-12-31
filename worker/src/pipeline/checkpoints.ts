@@ -26,6 +26,7 @@ import { runWithProviderRateScope } from "../lib/provider-rate-limit.js";
 import type { WorkflowState } from "./pipeline.js";
 import { noteDocumentStageComplete, noteRunPageStage, recordDocumentStageFailure, recordStrategyOutcome, runWorkload, recordDocumentStageRetry } from "./run-milestones.js";
 import { OCR_ESCALATION_STAGE_STAT, ocrEscalationStageStats } from "../ocr/escalation-stats.js";
+import { runCarriesCostCap } from "../ocr/page-reader-mode.js";
 import {
   buildRunProgressEvent,
   recordPageProgress,
@@ -131,16 +132,61 @@ export function isCostCapExceeded(state: WorkflowState): boolean {
 }
 
 /**
- * Whole pages a cost-capped run can still pay for at `perPageCents` each: the cap less the spend so far, floored.
- * Infinity without a cap (or for a page that bills nothing); 0 once the cap is reached. A reader that bills the flat
- * page charge sends no more pages than this, so its batch can never carry the run past its cap.
+ * Cents of page charges the capped-run readers of this worker process hold for pages they were sent and have not yet
+ * settled, by usage ledger (one per run in a process). In memory only: nothing is locked and nothing is written.
+ */
+const costCapCentsHeld = new WeakMap<object, number>();
+
+/** Cents held against the run's cost cap for reader pages in flight in this process (reserveCostCapCents). */
+export function costCapCentsInFlight(ledger: object): number {
+  return costCapCentsHeld.get(ledger) ?? 0;
+}
+
+/**
+ * Hold `cents` of the run's remaining cost cap for pages a reader is about to be sent, so a second batch that clamps
+ * while these are in flight cannot count the same headroom. Returns the release, which hands back up to `cents` (the
+ * whole hold by default) and never more than the hold has left: call it as each page settles, whether it was read (its
+ * charge is then in the ledger's pending spend), failed or was never sent. Synchronous, so a clamp and its hold made
+ * without an `await` between them are atomic in this process.
+ */
+export function reserveCostCapCents(ledger: object, cents: number): (cents?: number) => void {
+  let held = Number.isFinite(cents) && cents > 0 ? cents : 0;
+  costCapCentsHeld.set(ledger, costCapCentsInFlight(ledger) + held);
+  return (amount = held) => {
+    const back = Math.min(held, Number.isFinite(amount) && amount > 0 ? amount : 0);
+    if (!(back > 0)) return;
+    held -= back;
+    costCapCentsHeld.set(ledger, Math.max(0, costCapCentsInFlight(ledger) - back));
+  };
+}
+
+/**
+ * Whole pages a cost-capped run can still pay for at `perPageCents` each: the cap, less the spend this state knows of
+ * (runSpentCents), less the page charges this process holds for reader pages in flight (reserveCostCapCents), floored.
+ * Infinity without a cap (runCarriesCostCap) or for a page that bills nothing; 0 once the cap is reached.
+ *
+ * Fails closed: a cap, a spend figure or a page charge that is not a readable number funds no page (unlike
+ * isCostCapExceeded, which reads an unreadable spend as 0). A caller that holds what it sends, as the page reader does,
+ * cannot pass the cap together with any other reader batch of this run in the same worker process. Across processes
+ * (another shard or page task of the run on another worker) the bound is best-effort: this state sees their spend only
+ * as of its last checkpoint and none of their in-flight pages, so such batches can together pass the cap by at most
+ * what each sent before the next checkpoint; isCostCapExceeded then stops the run's further paid work as before.
  */
 export function costCapPagesRemaining(state: WorkflowState, perPageCents: number): number {
-  const cap = state.run.pipeline.maxCostCents;
-  if (cap === null || cap === undefined || cap <= 0) return Number.POSITIVE_INFINITY;
-  const left = cap - runSpentCents(state);
+  const pipeline = state.run.pipeline;
+  if (!runCarriesCostCap(pipeline)) return Number.POSITIVE_INFINITY;
+  const cap = pipeline.maxCostCents;
+  if (typeof cap !== "number" || !Number.isFinite(cap) || cap <= 0) return 0;
+  if (typeof perPageCents !== "number" || !Number.isFinite(perPageCents) || perPageCents < 0) return 0;
+  // Committed spend arrives as a number or a numeric string; unset means nothing is committed yet.
+  const raw: unknown = state.run.spentCents;
+  const committed = raw === null || raw === undefined ? 0 : typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() ? Number(raw) : Number.NaN;
+  const pending: unknown = state.usageLedger.pendingBillableCents;
+  if (!Number.isFinite(committed) || committed < 0 || typeof pending !== "number" || !Number.isFinite(pending) || pending < 0) return 0;
+  const left = cap - committed - pending - costCapCentsInFlight(state.usageLedger);
   if (!(left > 0)) return 0;
-  if (!(perPageCents > 0)) return Number.POSITIVE_INFINITY;
+  // A page that bills nothing spends none of the cap.
+  if (perPageCents === 0) return Number.POSITIVE_INFINITY;
   return Math.floor(left / perPageCents + 1e-9);
 }
 

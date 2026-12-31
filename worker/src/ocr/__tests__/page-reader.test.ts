@@ -2,8 +2,8 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BILLABLE_UNIT_METRICS, pageCredits, setPrivateModelEndpointRegistryForTests, UNIT_CHARGE_PROVIDER } from "@docslurp/shared";
-import { costCapPagesRemaining } from "../../pipeline/checkpoints.js";
+import { BILLABLE_UNIT_METRICS, DISTINCT_TEST_PRICING, installTestPricing, pageCredits, resetPricingProviderForTests, setPrivateModelEndpointRegistryForTests, speedBoostMultiplier, UNIT_CHARGE_PROVIDER } from "@docslurp/shared";
+import { costCapCentsInFlight, costCapPagesRemaining, reserveCostCapCents } from "../../pipeline/checkpoints.js";
 
 import {
   autoScanPageImageReaderProvider, createExtractorPluginHost, EXTRACTOR_PLUGIN_API_VERSION, loadedPluginCapabilities, PAGE_READER_NO_COMPUTE_PROPERTY, PAGE_READER_USAGE_PROPERTY, pageReaderUsageOf, registerExtractorPlugin, resetExtractorPluginsForTest,
@@ -14,13 +14,13 @@ import { WorkflowState } from "../../pipeline/pipeline.js";
 import { fakeOcrRunner, pngHeader } from "../../test/fake-ocr.js";
 import type { OcrPageRead, OcrReadOutcome } from "../engine.js";
 import type { HostedOcrReader } from "../hosted-reader.js";
-import { assertOcrConfiguration } from "../mode.js";
+import { assertOcrConfiguration, OcrRefusedError } from "../mode.js";
 import {
   assertOcrPageReaderConfiguration, readerKeepsRecognisedWords, DEFAULT_OCR_PAGE_READER_MAX_PAGES, ocrPageReaderMaxPages, ocrPageReaderMode, readPagesWithProvider, validatePageReadResults,
   readOcrPagesWithConfiguredReader, MAX_PAGE_READER_TOKENS_PER_PAGE, PAGE_READER_MAX_RELEASES_PER_ORG_DAY, pageReaderPagesRemaining, readPageImagesWithProvider,
-  resetPageReaderReleasesForTest, pageReaderImageBounds, type PageReaderContext,
+  resetPageReaderReleasesForTest, pageReaderCostCapPagesRemaining, pageReaderImageBounds, readerPageChargeCents, type PageReaderContext,
 } from "../page-reader.js";
-import { autoScanReadSetAside } from "../page-reader-mode.js";
+import { assertAutoReaderCostCappedRunsConfiguration, autoReaderServesCostCappedRuns, autoScanReadSetAside, runCarriesCostCap } from "../page-reader-mode.js";
 import { InMemoryPageReaderOrgBudget } from "../page-reader-budget.js";
 import { pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../page-reader-warm.js";
 import {
@@ -39,6 +39,7 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   resetExtractorPluginsForTest();
+  resetPricingProviderForTests();
   vi.restoreAllMocks();
   await rm(scratch, { recursive: true, force: true });
 });
@@ -143,6 +144,43 @@ describe("configuration", () => {
     expect(ocrPageReaderMaxPages({ DOCSLURP_OCR_PAGE_READER_MAX_PAGES: "0" })).toBe(0);
     expect(ocrPageReaderMaxPages({ DOCSLURP_OCR_PAGE_READER_MAX_PAGES: "20000" })).toBe(20_000);
     for (const bad of ["20001", "-1", "1.5", "many", "1e3"]) expect(() => ocrPageReaderMaxPages({ DOCSLURP_OCR_PAGE_READER_MAX_PAGES: bad }), bad).toThrow(/MAX_PAGES/);
+  });
+
+  it("refuses an unknown capped-run switch at startup and answers off for it mid-run", () => {
+    const capped = { quality: "auto", ladder: { maxRung: "ocr" }, maxCostCents: 10 } as unknown as Parameters<typeof autoScanReaderAllows>[0];
+    const uncapped = { quality: "auto", ladder: { maxRung: "ocr" } } as unknown as Parameters<typeof autoScanReaderAllows>[0];
+    const on = { DOCSLURP_AUTO_SCAN_PAGE_READER: "on", DOCSLURP_OCR_PAGE_READER: "all" };
+    expect(autoScanReaderAllows(capped, "org-1", on)).toBe(true);
+    expect(autoScanReaderAllows(capped, "org-1", { ...on, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: " ON " })).toBe(true);
+    expect(autoScanReaderAllows(capped, "org-1", { ...on, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" })).toBe(false);
+    for (const bad of ["false", "0", "no", "maybe"]) {
+      const env = { ...on, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: bad };
+      // The worker does not start on it, whether or not any reader is on.
+      expect(() => assertAutoReaderCostCappedRunsConfiguration(env), bad).toThrow(/DOCSLURP_AUTO_READER_COST_CAPPED_RUNS must be on or off/);
+      expect(() => assertOcrConfiguration({ DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: bad }), bad).toThrow(/DOCSLURP_AUTO_READER_COST_CAPPED_RUNS must be on or off/);
+      // Mid-run it never throws (no customer document fails on it): the capped run keeps the recogniser alone.
+      expect(autoReaderServesCostCappedRuns(env), bad).toBe(false);
+      expect(autoScanReaderAllows(capped, "org-1", env), bad).toBe(false);
+      expect(autoScanReaderAllows(uncapped, "org-1", env), bad).toBe(true);
+    }
+    for (const good of [undefined, "", "on", "off", " Off "]) {
+      expect(() => assertOcrConfiguration({ DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: good }), String(good)).not.toThrow();
+    }
+  });
+
+  it("reads one cost cap test everywhere: any value but unset and 0 is a cap", () => {
+    const auto = (maxCostCents: unknown) => ({ quality: "auto", ladder: { maxRung: "ocr" }, maxCostCents }) as unknown as Parameters<typeof autoScanReaderAllows>[0];
+    const off = { DOCSLURP_AUTO_SCAN_PAGE_READER: "on", DOCSLURP_OCR_PAGE_READER: "all", DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" };
+    for (const none of [undefined, null, 0]) {
+      expect(runCarriesCostCap({ maxCostCents: none }), String(none)).toBe(false);
+      expect(autoScanReaderAllows(auto(none), "org-1", off), String(none)).toBe(true);
+    }
+    // An unreadable cap is a cap: with the switch off the reader is refused like any capped run.
+    for (const cap of [10, 0.5, -1, Number.NaN, Number.POSITIVE_INFINITY, "10", "ten", "", {}]) {
+      expect(runCarriesCostCap({ maxCostCents: cap }), String(cap)).toBe(true);
+      expect(autoScanReaderAllows(auto(cap), "org-1", off), String(cap)).toBe(false);
+    }
+    expect(runCarriesCostCap(undefined)).toBe(false);
   });
 
   it("scopes the Auto scan reader to listed organizations and refuses malformed scoping at startup", () => {
@@ -638,6 +676,143 @@ describe("readPagesWithProvider", () => {
     expect(costCapPagesRemaining(tight, charge)).toBe(0);
     expect(costCapPagesRemaining(runState({ pipeline: { quality: "auto" } }), charge)).toBe(Number.POSITIVE_INFINITY);
     expect(costCapPagesRemaining(roomy, 0)).toBe(Number.POSITIVE_INFINITY);
+  });
+
+  it("clamps a speed-boosted capped run by the boosted charge the ledger bills", async () => {
+    // Recognisable test prices: the boost multiplies every page charge by 4.
+    installTestPricing(DISTINCT_TEST_PRICING);
+    expect(speedBoostMultiplier(true)).toBeGreaterThan(1);
+    const pipeline = { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard" };
+    // The clamp's charge is the charge the ledger buffers for a read, boosted or not.
+    for (const speedBoost of [false, true]) {
+      const state = runState({ pipeline: { ...pipeline, speedBoost } });
+      const charge = readerPageChargeCents(state.usageLedger, "ocr-page-reader");
+      state.usageLedger.chargeOcrPage({ documentId: "doc-1", pageNumber: 1, readBy: "ocr-page-reader" });
+      expect(state.usageLedger.pendingBillableCents).toBe(charge);
+      expect(charge).toBeGreaterThan(0);
+    }
+    const plain = readerPageChargeCents(runState({ pipeline }).usageLedger, "ocr-page-reader");
+    const boosted = runState({ pipeline: { ...pipeline, speedBoost: true, maxCostCents: plain * 4 * 2.5 } });
+    expect(readerPageChargeCents(boosted.usageLedger, "ocr-page-reader")).toBe(plain * 4);
+    // The cap pays for two boosted pages (it would pay for ten unboosted ones): two are sent, and the cap holds.
+    const provider = reader(echo);
+    const summary = await readPagesWithProvider(await outcomeWith([1, 2, 3, 4, 5].map((pageNumber) => ({ pageNumber }))), provider, ctx(boosted));
+    expect(summary).toMatchObject({ attempted: 2, replaced: 2, skipped: { "cost-cap": 3 } });
+    expect((provider.read.mock.calls[0]![0] as PageImageReadJob).pages).toHaveLength(2);
+    expect(boosted.usageLedger.pendingBillableCents).toBe(plain * 4 * 2);
+    expect(boosted.usageLedger.pendingBillableCents).toBeLessThanOrEqual(boosted.run.pipeline.maxCostCents!);
+    // A ledger whose boost cannot be read funds no page.
+    expect(readerPageChargeCents({ optionPageClass: () => null, ocrPageClass: () => true } as never, "ocr-page-reader")).toBeNaN();
+  });
+
+  it("holds the cap for pages in flight, so two overlapping batches never spend the same headroom", async () => {
+    const pipeline = { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard" };
+    const charge = readerPageChargeCents(runState({ pipeline }).usageLedger, "ocr-page-reader");
+    // Room for exactly one page.
+    const state = runState({ pipeline: { ...pipeline, maxCostCents: charge * 1.5 } });
+    let answer!: () => void;
+    const held = new Promise<void>((resolve) => { answer = resolve; });
+    const provider = reader(async (job) => { await held; return await echo(job); });
+    // Two documents of the run read at once on its one ledger (as do the two reader jobs one document keeps in flight).
+    const first = readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), provider, ctx(state));
+    const second = readPagesWithProvider(await outcomeWith([{ pageNumber: 2 }]), provider, ctx(state, { documentId: "doc-2" }));
+    // One batch is in flight with the page held; the other finds no headroom and ends without sending.
+    const loser = await Promise.race([first, second]);
+    expect(loser).toMatchObject({ attempted: 0, skipped: { "cost-cap": 1 } });
+    expect(provider.read).toHaveBeenCalledTimes(1);
+    expect(costCapCentsInFlight(state.usageLedger)).toBe(charge);
+    expect(pageReaderCostCapPagesRemaining(state, "ocr-page-reader")).toBe(0);
+    answer();
+    const summaries = await Promise.all([first, second]);
+    expect(summaries.map((summary) => summary.replaced).sort()).toEqual([0, 1]);
+    expect(provider.read).toHaveBeenCalledTimes(1);
+    // Settled: the hold is gone and the page's charge stands in its place, within the cap.
+    expect(costCapCentsInFlight(state.usageLedger)).toBe(0);
+    expect(state.usageLedger.pendingBillableCents).toBe(charge);
+    expect(state.usageLedger.pendingBillableCents).toBeLessThanOrEqual(charge * 1.5);
+    const third = await readPagesWithProvider(await outcomeWith([{ pageNumber: 3 }]), provider, ctx(state, { documentId: "doc-3" }));
+    expect(third).toMatchObject({ attempted: 0, skipped: { "cost-cap": 1 } });
+  });
+
+  it("gives the cap hold back when a job fails, throws or is never sent", async () => {
+    const pipeline = { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard" };
+    const charge = readerPageChargeCents(runState({ pipeline }).usageLedger, "ocr-page-reader");
+    const state = runState({ pipeline: { ...pipeline, maxCostCents: charge * 1.5 } });
+    // A failed job charged nothing: its page's headroom is free again.
+    const failing = reader(async () => { throw new Error("reader fell over"); });
+    const failed = await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), failing, ctx(state));
+    expect(failed).toMatchObject({ attempted: 1, replaced: 0 });
+    expect(costCapCentsInFlight(state.usageLedger)).toBe(0);
+    // A job whose error leaves the reader (a refusal) releases on the way out.
+    const refusing = reader(async () => { throw new OcrRefusedError("refused", "test"); });
+    await expect(readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), refusing, ctx(state, { documentId: "doc-2" }))).rejects.toThrow(OcrRefusedError);
+    expect(costCapCentsInFlight(state.usageLedger)).toBe(0);
+    // Pages the organization's daily cap refuses were held and never sent.
+    const unsent = await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), reader(echo), ctx(state, { documentId: "doc-3", orgDailyMaxCostCents: 0 } as never));
+    expect(unsent.attempted).toBe(0);
+    expect(costCapCentsInFlight(state.usageLedger)).toBe(0);
+    // So the page is still affordable.
+    const ok = await readPagesWithProvider(await outcomeWith([{ pageNumber: 1 }]), reader(echo), ctx(state, { documentId: "doc-4" }));
+    expect(ok).toMatchObject({ attempted: 1, replaced: 1 });
+    expect(costCapCentsInFlight(state.usageLedger)).toBe(0);
+    // The release never hands back more than its own hold, and a bad amount holds nothing.
+    const ledger = {};
+    const release = reserveCostCapCents(ledger, 3);
+    const other = reserveCostCapCents(ledger, 2);
+    release(1);
+    release(10);
+    release();
+    expect(costCapCentsInFlight(ledger)).toBe(2);
+    other();
+    reserveCostCapCents(ledger, Number.NaN);
+    reserveCostCapCents(ledger, -5);
+    expect(costCapCentsInFlight(ledger)).toBe(0);
+  });
+
+  it("funds no reader page when the cap or the spend cannot be read", async () => {
+    const pipeline = { quality: "auto", ladder: { maxRung: "ocr" }, privacyMode: "standard" };
+    const charge = readerPageChargeCents(runState({ pipeline }).usageLedger, "ocr-page-reader");
+    const withRun = (run: Record<string, unknown>) => runState({ ...run, pipeline: { ...pipeline, maxCostCents: 100, ...(run.pipeline as object) } });
+    // Readable: unset spend is none committed, and committed spend may arrive as a numeric string.
+    expect(costCapPagesRemaining(withRun({ spentCents: undefined }), 1)).toBe(100);
+    expect(costCapPagesRemaining(withRun({ spentCents: null }), 1)).toBe(100);
+    expect(costCapPagesRemaining(withRun({ spentCents: "40" }), 1)).toBe(60);
+    expect(costCapPagesRemaining(withRun({ spentCents: 40 }), 0)).toBe(Number.POSITIVE_INFINITY);
+    expect(costCapPagesRemaining(withRun({ spentCents: 100 }), 0)).toBe(0);
+    for (const maxCostCents of [null, undefined, 0]) {
+      expect(costCapPagesRemaining(withRun({ pipeline: { maxCostCents } }), 1), String(maxCostCents)).toBe(Number.POSITIVE_INFINITY);
+    }
+    // Unreadable: nothing is funded, where reading it as 0 or as no cap would grant the whole headroom.
+    const unreadable: Array<[string, Record<string, unknown>, number]> = [
+      ["NaN cap", { pipeline: { maxCostCents: Number.NaN } }, 1],
+      ["string cap", { pipeline: { maxCostCents: "100" } }, 1],
+      ["negative cap", { pipeline: { maxCostCents: -100 } }, 1],
+      ["infinite cap", { pipeline: { maxCostCents: Number.POSITIVE_INFINITY } }, 1],
+      ["NaN spend", { spentCents: Number.NaN }, 1],
+      ["string spend", { spentCents: "a lot" }, 1],
+      ["empty spend", { spentCents: " " }, 1],
+      ["negative spend", { spentCents: -500 }, 1],
+      ["object spend", { spentCents: {} }, 1],
+      ["NaN charge", {}, Number.NaN],
+      ["negative charge", {}, -1],
+    ];
+    for (const [label, run, perPage] of unreadable) {
+      expect(costCapPagesRemaining(withRun(run), perPage), label).toBe(0);
+    }
+    // isCostCapExceeded keeps its own reading of such a run; only the reader's clamp fails closed.
+    for (const [label, run] of unreadable.slice(0, 9)) {
+      const state = withRun(run);
+      const provider = reader(echo);
+      const outcome = await outcomeWith([{ pageNumber: 1 }, { pageNumber: 2 }]);
+      const summary = await readPagesWithProvider(outcome, provider, ctx(state));
+      expect(provider.read, label).not.toHaveBeenCalled();
+      expect(summary.skipped, label).toEqual({ "cost-cap": 2 });
+      // The recogniser's text stands and nothing is held or charged.
+      expect(outcome.pages.map((page) => page.text), label).toEqual(["recogniser 1", "recogniser 2"]);
+      expect(costCapCentsInFlight(state.usageLedger), label).toBe(0);
+      expect(state.usageLedger.pendingBillableCents, label).toBe(0);
+    }
+    expect(charge).toBeGreaterThan(0);
   });
 
   it("stops at the organization's daily provider-cost cap, which the run cost cap does not see", async () => {

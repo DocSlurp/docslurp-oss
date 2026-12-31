@@ -567,6 +567,7 @@ GRID_MIN_SHARED = 0.5        # in a grid, the row boundaries are at least this s
 GRID_MIN_ALIGNED = 0.75      # in a grid, the cells of at least this share of the rows start or centre on the same line
 GRID_ALIGN = 0.5             # cells start (or centre) on the same line when they are within this many heights
 APART_GAP = 1.5              # a full-width gap this many heights tall sets a block or a running header or footer apart
+EDGE_LEVEL = 2.0             # columns start (or end) level when their first (last) lines are within this many heights
 FORM_MIN_PARAGRAPH = 12      # a paragraph beside a form holds at least this many lines,
 FORM_MIN_ASPECT = 12.0       # each at least this many heights wide at the median
 FORM_ALIGN = 0.2             # a field sits on a paragraph line when their centres are within this many heights
@@ -681,6 +682,17 @@ def _columns(entries, height, crossing, narrow=False, rtl=False):
                     for entry in columns[index + 1 if rtl else index] if entry['box'][2] - entry['box'][0] >= COLUMN_SHORT_WIDTH * height]
             if 2 * sum(-JUSTIFIED_SLACK * height <= end for end in ends) < len(ends) or not ends:
                 return None
+        # Justified columns set on one baseline grid pair line for line, and so do a closely set table's rows. Text
+        # justified in every column also fills the last one (the first, right to left), whose far side no gutter
+        # checks: when every line pairs across the gutters and most lines of that column stop short of its far edge,
+        # the cells are ragged (a table's), and the rows stay rows.
+        wide = [[entry for entry in column if entry['box'][2] - entry['box'][0] >= COLUMN_SHORT_WIDTH * height] for column in columns]
+        if all(wide) and _lines_pair(wide, height):
+            last = wide[0 if rtl else -1]
+            edge = min(entry['box'][0] for entry in last) if rtl else max(entry['box'][2] for entry in last)
+            reach = sum(abs(edge - entry['box'][0 if rtl else 2]) <= JUSTIFIED_SLACK * height for entry in last)
+            if 2 * reach < len(last):
+                return None
     # A gutter next to an empty column (one only crossing boxes sat beside) is no gutter.
     columns = [column for column in columns if column]
     if len(columns) < 2:
@@ -739,14 +751,18 @@ def _centre_y(entry):
 
 
 def _assign_to_rows(entries, rows):
-    """Every entry of a region (crossing boxes included) in the row whose vertical extent is nearest its centre."""
-    extents = [(min(entry['box'][1] for entry in row), max(entry['box'][3] for entry in row)) for row in rows]
+    """Every entry of a region (crossing boxes included) in the row whose vertical extent is nearest its centre (the
+    upper row when two are as near). `rows` come from _split_at_gaps: top to bottom, with a gap between neighbours, so
+    the nearest row is the last one starting at or above the centre, or the one after it."""
+    tops = [min(entry['box'][1] for entry in row) for row in rows]
+    bottoms = [max(entry['box'][3] for entry in row) for row in rows]
     assigned = [[] for _ in rows]
     for entry in entries:
         centre = _centre_y(entry)
-        nearest = min(range(len(extents)), key=lambda k: 0 if extents[k][0] <= centre <= extents[k][1]
-                      else min(abs(centre - extents[k][0]), abs(centre - extents[k][1])))
-        assigned[nearest].append(entry)
+        at = max(0, bisect.bisect_right(tops, centre) - 1)
+        if centre > bottoms[at] and at + 1 < len(rows) and tops[at + 1] - centre < centre - bottoms[at]:
+            at += 1
+        assigned[at].append(entry)
     return [row for row in assigned if row]
 
 
@@ -754,7 +770,12 @@ def _flatten(parts):
     return [region for part in parts for region in part]
 
 
-def _is_grid(columns, rows, height):
+def _column_index(columns):
+    """Each box's column, by the box's identity."""
+    return {id(entry): index for index, column in enumerate(columns) for entry in column}
+
+
+def _is_grid(columns, rows, height, column_of=None):
     """Whether candidate columns are a table's columns: `rows` are their boxes split at the gaps that cross every column
     at once. A table breaks where its rows do and nowhere else, and each row's cells start (or centre) on one line.
     Columns of running text that merely pause together a few times break more often on their own and fall out of line:
@@ -764,7 +785,8 @@ def _is_grid(columns, rows, height):
         return False
     if boundaries < GRID_MIN_SHARED * max(len(_split_at_gaps(column, ROW_GAP * height)) - 1 for column in columns):
         return False
-    column_of = {id(entry): index for index, column in enumerate(columns) for entry in column}
+    if column_of is None:
+        column_of = _column_index(columns)
     shared = aligned = 0
     for row in rows:
         cells = {}
@@ -780,10 +802,9 @@ def _is_grid(columns, rows, height):
     return aligned >= GRID_MIN_ALIGNED * shared
 
 
-def _row_cells(row, columns, rtl):
+def _row_cells(row, column_of, rtl):
     """A grid row as (crossing boxes above its cells, its cells in reading order, crossing boxes below or among them),
-    or None when one column fills the row."""
-    column_of = {id(entry): index for index, column in enumerate(columns) for entry in column}
+    or None when one column fills the row. `column_of` is the region's _column_index, built once for all its rows."""
     cells, crossing = {}, []
     for entry in row:
         if id(entry) in column_of:
@@ -817,13 +838,39 @@ def _is_line(entries):
     return bottom - top <= 1.5 * max(entry['box'][3] - entry['box'][1] for entry in entries)
 
 
-def _edge_strips(entries, height):
+def _is_furniture(strip, columns, column_of, height, foot):
+    """Whether a line set apart at the page's top (its foot, with `foot`) belongs to the page and not to one column. It
+    does when it reaches more than one column (it crosses a gutter, or its pieces sit over different columns), or when
+    the columns start (end) level: the column it sits over begins (stops) within EDGE_LEVEL heights of the first
+    (last) other column. Over a column that starts higher (under one that runs longer) than every other, it is that
+    column's own line: a heading, a footnote."""
+    over = {column_of.get(id(entry)) for entry in strip}
+    if len(over) != 1 or None in over:
+        return True
+    own = over.pop()
+    mine = {id(entry) for entry in strip}
+    edges = {}
+    for index, column in enumerate(columns):
+        rest = [entry['box'][3 if foot else 1] for entry in column if id(entry) not in mine]
+        if rest:
+            edges[index] = max(rest) if foot else min(rest)
+    if own not in edges or len(edges) < 2:
+        return True
+    others = [edge for index, edge in edges.items() if index != own]
+    lead = edges[own] - max(others) if foot else min(others) - edges[own]
+    return lead <= EDGE_LEVEL * height
+
+
+def _edge_strips(entries, height, columns):
     """(top line or None, body, bottom line or None): a single line set apart from everything else on the page by a
     full-width gap, at its top or its foot (a running header, a footer, a page number). It reads in place, before or
-    after the columns, instead of opening or closing whichever column it happens to sit above or below."""
+    after the columns, instead of opening or closing whichever column it happens to sit above or below. A line that
+    belongs to one of `columns` (see _is_furniture) stays in the body, and reads with its column."""
     bands = _split_at_gaps(entries, APART_GAP * height)
-    top = bands[0] if len(bands) > 1 and _is_line(bands[0]) else None
-    bottom = bands[-1] if len(bands) > (2 if top else 1) and _is_line(bands[-1]) else None
+    column_of = _column_index(columns) if len(bands) > 1 else {}
+    top = bands[0] if len(bands) > 1 and _is_line(bands[0]) and _is_furniture(bands[0], columns, column_of, height, False) else None
+    bottom = (bands[-1] if len(bands) > (2 if top else 1) and _is_line(bands[-1])
+              and _is_furniture(bands[-1], columns, column_of, height, True) else None)
     body = [entry for band in bands[(1 if top else 0):(len(bands) - 1 if bottom else len(bands))] for entry in band]
     return top, body, bottom
 
@@ -848,17 +895,17 @@ def _column_groups(columns, spanning):
     return groups
 
 
-def _band_regions(band, columns, rtl, height, depth):
+def _band_regions(band, column_of, rtl, height, depth):
     """A band between crossing boxes in reading order. The band is searched afresh (it may hold a table, or finer
     columns). Where that leaves boxes of several of the region's columns in one region, the columns the whole region
-    already showed still stand, provided each holds running text there and they are not a table's rows."""
-    column_of = {id(entry): index for index, column in enumerate(columns) for entry in column}
+    already showed (`column_of`, numbered left to right) still stand, provided each holds running text there and
+    they are not a table's rows."""
     regions = []
     for region in reading_regions(band, rtl, height, depth + 1):
         parts = {}
         for entry in region:
             parts.setdefault(column_of[id(entry)], []).append(entry)
-        parts = [parts[index] for index in sorted(parts)]   # `columns` come in reading order
+        parts = [parts[index] for index in sorted(parts, reverse=rtl)]   # columns in reading order
         if (len(parts) < 2 or any(len(part) < COLUMN_MIN_BOXES or not _is_prose(part, height) for part in parts)
                 or _is_grid(parts, _split_at_gaps(region, ROW_GAP * height), height)):
             regions.append(region)
@@ -904,7 +951,8 @@ def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=F
         return [entries]
     inside = [entry for column in columns for entry in column]
     rows = _split_at_gaps(inside, ROW_GAP * height)
-    grid = _is_grid(columns, rows, height)
+    column_of = _column_index(columns)
+    grid = _is_grid(columns, rows, height, column_of)
     # More boxes cross the gutters than one gutter may be crossed by: the columns do not run the length of the region (a
     # page of panels, each with its own columns). Where the columns pause together, each part is searched on its own.
     panels = not grid and len(rows) > 1 and len(spanning) > crossing
@@ -912,7 +960,7 @@ def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=F
         # Rows that break across every column at once are a table's rows: keep them, look for columns only inside a row.
         assigned = _assign_to_rows(entries, rows)
         parts = [reading_regions(row, rtl, height, depth + 1) for row in assigned]
-        split = [] if panels else [_row_cells(row, columns, rtl) for row in assigned]
+        split = [] if panels else [_row_cells(row, column_of, rtl) for row in assigned]
         if any(found and not _lines_pair(found[1], height) for found in split):
             # Some row's cells wrap on their own, so the cells hold running text: every row of several lines reads cell
             # by cell. While every row's lines pair up across the columns, the lines may be the rows: they stay as read.
@@ -924,7 +972,7 @@ def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=F
             return [entries]
         return _flatten(parts)
     if depth == 0:
-        top, body, bottom = _edge_strips(entries, height)
+        top, body, bottom = _edge_strips(entries, height, columns)
         if top or bottom:
             return ([top] if top else []) + reading_regions(body, rtl, height, depth + 1) + ([bottom] if bottom else [])
     groups = _column_groups(columns, spanning) if spanning else [[index] for index in range(len(columns))]
@@ -944,18 +992,22 @@ def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=F
         crossing = sorted((entry for entry in spanning if len(groups) == 1 or (entry['box'][0] < right and entry['box'][2] > left)),
                           key=lambda entry: (entry['box'][1], entry['box'][0]))
         crossing_ids = {id(entry) for entry in crossing}
-        previous = float('-inf')
-        for spanner in crossing + [None]:
-            edge = _centre_y(spanner) if spanner else float('inf')
-            band = [entry for entry in inside if previous <= _centre_y(entry) < edge]
+        # Each box falls in the band above the first crossing box whose centre is below its own. A crossing box whose
+        # centre is above that of one before it (a tall box beside a short one) closes an empty band.
+        edges = []
+        for spanner in crossing:
+            edges.append(max(_centre_y(spanner), edges[-1] if edges else float('-inf')))
+        bands = [[] for _ in range(len(crossing) + 1)]
+        for entry in inside:
+            bands[bisect.bisect_right(edges, _centre_y(entry))].append(entry)
+        for band, spanner in zip(bands, crossing + [None]):
             if band:
-                regions += _band_regions(band, [columns[index] for index in group], rtl, height, depth)
+                regions += _band_regions(band, column_of, rtl, height, depth)
             if spanner:
                 if regions and len(regions[-1]) == 1 and id(regions[-1][0]) in crossing_ids:
                     regions[-1] = regions[-1] + [spanner]   # consecutive crossing boxes read together
                 else:
                     regions.append([spanner])
-            previous = edge
     return regions
 
 

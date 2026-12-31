@@ -101,17 +101,38 @@ export function autoScanReadSetAside(text: string, tables = autoScanPageReaderTa
 }
 
 /**
- * `DOCSLURP_AUTO_READER_COST_CAPPED_RUNS`: whether the Auto readers (scan pages, uploaded images and queued equations)
- * serve a run that carries a cost cap (`maxCostCents`). `on` (the default, also when unset): they do. Each page they read
- * bills the same flat page charge the recogniser's read of it bills, once per run and page, and the reader sends no more
- * pages than the cap's remaining spend pays for (page-reader.ts), so the cap bounds the run exactly as without them.
- * `off`: a capped run keeps the recogniser alone, as before this setting existed. Throws on anything else.
+ * Whether the run carries a cost cap as far as the Auto readers are concerned: every `maxCostCents` but unset (null,
+ * undefined) and 0. A value that is not a positive finite number (NaN, a string, a negative) counts as a cap the worker
+ * cannot read, so the readers treat the run as capped and the clamp (checkpoints.ts costCapPagesRemaining) funds no page.
+ */
+export function runCarriesCostCap(pipeline: { maxCostCents?: unknown } | null | undefined): boolean {
+  const cap = pipeline?.maxCostCents;
+  return cap !== null && cap !== undefined && cap !== 0;
+}
+
+const AUTO_READER_COST_CAPPED_RUNS = "DOCSLURP_AUTO_READER_COST_CAPPED_RUNS";
+
+/**
+ * `DOCSLURP_AUTO_READER_COST_CAPPED_RUNS`: whether the Auto readers (scan pages, uploaded images, OCR-layer rescans and
+ * queued equations) serve a run that carries a cost cap (`maxCostCents`). `on` (the default, also when unset): they do.
+ * Each page they read bills the same flat page charge the recogniser's read of it bills, once per run and page, and the
+ * reader sends no more pages than the cap's remaining spend pays for (page-reader.ts). `off`: a capped run keeps the
+ * recogniser alone, as before this setting existed.
+ *
+ * Any other value is refused when the worker starts (assertAutoReaderCostCappedRunsConfiguration, from mode.ts assertOcrConfiguration).
+ * Read mid-run it never throws: an unknown value answers `off`, the closed side, so it cannot fail a customer document.
  */
 export function autoReaderServesCostCappedRuns(env: NodeJS.ProcessEnv = process.env): boolean {
-  const value = env.DOCSLURP_AUTO_READER_COST_CAPPED_RUNS?.trim().toLowerCase();
-  if (!value || value === "on") return true;
-  if (value !== "off") throw new Error("DOCSLURP_AUTO_READER_COST_CAPPED_RUNS must be on or off");
-  return false;
+  const value = env[AUTO_READER_COST_CAPPED_RUNS]?.trim().toLowerCase();
+  return !value || value === "on";
+}
+
+/** Startup check of `DOCSLURP_AUTO_READER_COST_CAPPED_RUNS`: throws unless it is unset, `on` or `off`. */
+export function assertAutoReaderCostCappedRunsConfiguration(env: NodeJS.ProcessEnv = process.env): void {
+  const value = env[AUTO_READER_COST_CAPPED_RUNS]?.trim().toLowerCase();
+  if (value && value !== "on" && value !== "off") {
+    throw new Error(`${AUTO_READER_COST_CAPPED_RUNS} must be on or off; got ${JSON.stringify(value)}`);
+  }
 }
 
 export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string | null | undefined, env: NodeJS.ProcessEnv = process.env, kind: "pdf" | "image" = "pdf"): boolean {
@@ -121,7 +142,7 @@ export function autoScanReaderAllows(pipeline: PipelineFeatures, orgId: string |
   return ocrPageReaderMode(env) === "all"
     && pipeline.quality === "auto" && effectiveLadder(pipeline).maxRung === "ocr"
     && privacyModeAllowsHosted(pipeline.privacyMode ?? "standard")
-    && (!(Number(pipeline.maxCostCents) > 0) || autoReaderServesCostCappedRuns(env));
+    && (!runCarriesCostCap(pipeline) || autoReaderServesCostCappedRuns(env));
 }
 /** Most pages one document may send to the reader unless `DOCSLURP_OCR_PAGE_READER_MAX_PAGES` says otherwise. */
 export const DEFAULT_OCR_PAGE_READER_MAX_PAGES = 2000;

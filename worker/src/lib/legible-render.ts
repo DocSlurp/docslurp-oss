@@ -45,17 +45,48 @@ export const LEGIBLE_RENDER_ENV = "DOCSLURP_LEGIBLE_RENDER";
 export const LEGIBLE_RENDER_MAX_PAGES_ENV = "DOCSLURP_LEGIBLE_RENDER_MAX_PAGES";
 export const LEGIBLE_RENDER_DEFAULT_MAX_PAGES = 2_000;
 
-/** `DOCSLURP_LEGIBLE_RENDER`: on unless set to `off`. */
-export function legibleRenderEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env[LEGIBLE_RENDER_ENV]?.trim().toLowerCase() !== "off";
+export const LEGIBLE_RENDER_MAX_PAGES_LIMIT = 100_000;
+
+/** A legible-render setting holds a value this module does not accept. Raised at worker startup, and by every read. */
+export class LegibleRenderConfigurationError extends Error {
+  constructor(readonly variable: string, value: string, accepted: string) {
+    super(`${variable}=${JSON.stringify(value.length > 40 ? `${value.slice(0, 40)}...` : value)} is not valid; set ${accepted}, or leave it unset`);
+    this.name = "LegibleRenderConfigurationError";
+  }
 }
 
-/** `DOCSLURP_LEGIBLE_RENDER_MAX_PAGES`: most pages of one document rendered larger (0 to 100,000; default 2,000). */
+/**
+ * `DOCSLURP_LEGIBLE_RENDER`: `on` or `off`; unset or empty is on. Any other value (`false`, `0`, `no`) throws: a
+ * misspelt off switch never leaves the policy on.
+ */
+export function legibleRenderEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env[LEGIBLE_RENDER_ENV]?.trim() ?? "";
+  if (raw === "" || raw === "on") return true;
+  if (raw === "off") return false;
+  throw new LegibleRenderConfigurationError(LEGIBLE_RENDER_ENV, raw, "on or off");
+}
+
+/**
+ * `DOCSLURP_LEGIBLE_RENDER_MAX_PAGES`: most pages of one document rendered larger, a plain whole number from 0 to
+ * 100,000; unset or empty is 2,000. Any other value (`-1`, `1e3`, `200000`, `2,000`) throws: a mistyped cap never
+ * becomes the default.
+ */
 export function legibleRenderMaxPages(env: NodeJS.ProcessEnv = process.env): number {
-  const raw = env[LEGIBLE_RENDER_MAX_PAGES_ENV]?.trim();
-  if (!raw || !/^\d{1,6}$/.test(raw)) return LEGIBLE_RENDER_DEFAULT_MAX_PAGES;
-  const parsed = Number(raw);
-  return parsed <= 100_000 ? parsed : LEGIBLE_RENDER_DEFAULT_MAX_PAGES;
+  const raw = env[LEGIBLE_RENDER_MAX_PAGES_ENV]?.trim() ?? "";
+  if (raw === "") return LEGIBLE_RENDER_DEFAULT_MAX_PAGES;
+  const parsed = /^(?:0|[1-9]\d{0,5})$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!(parsed <= LEGIBLE_RENDER_MAX_PAGES_LIMIT)) {
+    throw new LegibleRenderConfigurationError(LEGIBLE_RENDER_MAX_PAGES_ENV, raw, `a whole number from 0 to ${LEGIBLE_RENDER_MAX_PAGES_LIMIT}`);
+  }
+  return parsed;
+}
+
+/**
+ * Startup check: both settings parse. Throws `LegibleRenderConfigurationError` (the worker does not start) so a bad value
+ * is refused before any document is read, not on the first page that would be rendered larger.
+ */
+export function assertLegibleRenderConfiguration(env: NodeJS.ProcessEnv = process.env): { enabled: boolean; maxPages: number } {
+  return { enabled: legibleRenderEnabled(env), maxPages: legibleRenderMaxPages(env) };
 }
 
 export interface LegibleRenderEvidence {

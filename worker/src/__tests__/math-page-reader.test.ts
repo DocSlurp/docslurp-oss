@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BILLABLE_UNIT_METRICS, defaultPipelineFeatures } from "@docslurp/shared";
+import { BILLABLE_UNIT_METRICS, defaultPipelineFeatures, pageCredits } from "@docslurp/shared";
 
 import {
   createExtractorPluginHost, EXTRACTOR_PLUGIN_API_VERSION, PAGE_IMAGE_READ_FAILURES, loadedPluginCapabilities, mathPageImageReaderProvider, registerExtractorPlugin,
@@ -12,6 +12,8 @@ import type { Document } from "../models.js";
 import { DEFAULT_VISION_PAGE_ATTEMPTS, findVisionGuardStop, MemoryVisionAttemptBackend, visionGuardFor, type VisionAttemptBackend } from "../lib/vision-attempt-guard.js";
 import { InMemoryPageReaderOrgBudget } from "../ocr/page-reader-budget.js";
 import { assertMathPageReaderConfiguration, mathPageReaderMode, mathPageReaderOrgIds } from "../ocr/page-reader-mode.js";
+import { assertOcrConfiguration } from "../ocr/mode.js";
+import { costCapCentsInFlight } from "../pipeline/checkpoints.js";
 import { pageReaderReadyNow, pageReaderWarmSnapshot, resetPageReaderWarmForTest } from "../ocr/page-reader-warm.js";
 import { WorkflowState } from "../pipeline/pipeline.js";
 import { encodingReadPageCap, ENCODING_MATH_READ_SIGNAL, ENCODING_TABLE_READ_SIGNAL } from "../stages/classify-route.js";
@@ -745,13 +747,29 @@ describe("raster math on the OCR rung", () => {
     const { state, provider } = setup();
     expect(rasterMathReader(state)).toBe(provider);
     // A cost cap no longer refuses the reader (its reads bill the flat page charge the cap already bounds); the
-    // rollback switch restores the refusal, and a malformed value is a startup error, never a silent default.
+    // rollback switch restores the refusal. A malformed value stops the worker at startup (assertOcrConfiguration); read
+    // mid-run it never throws and answers off, so the capped run keeps the recogniser and no document fails on it.
     const capped = runState(pdf(), {}, { ...pipeline, maxCostCents: 2 });
     capped.usageLedger.optionPageClass = () => "ocr";
     expect(rasterMathReader(capped)).toBe(provider);
     expect(rasterMathReader(capped, { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" })).toBeNull();
     expect(rasterMathReader(state, { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" })).toBe(provider);
-    expect(() => rasterMathReader(capped, { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "maybe" })).toThrow(/must be on or off/);
+    for (const bad of ["maybe", "false"]) {
+      const env = { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: bad };
+      expect(() => assertOcrConfiguration({ DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: bad }), bad).toThrow(/DOCSLURP_AUTO_READER_COST_CAPPED_RUNS must be on or off/);
+      expect(rasterMathReader(capped, env), bad).toBeNull();
+      expect(rasterMathReader(state, env), bad).toBe(provider);
+    }
+    // One cap test for both gates (page-reader-mode.ts runCarriesCostCap): a cap the worker cannot read is still a cap,
+    // so the switch refuses it; only unset and 0 are no cap.
+    const off = { ...process.env, DOCSLURP_AUTO_READER_COST_CAPPED_RUNS: "off" };
+    for (const [maxCostCents, reads] of [[Number.NaN, false], ["2", false], [-2, false], [0, true], [null, true]] as const) {
+      const odd = runState(pdf(), {}, { ...pipeline, maxCostCents });
+      odd.usageLedger.optionPageClass = () => "ocr";
+      expect(rasterMathReader(odd, off), String(maxCostCents)).toBe(reads ? provider : null);
+      // With the switch on the reader is selected, and the clamp decides what it may be sent.
+      expect(rasterMathReader(odd), String(maxCostCents)).toBe(provider);
+    }
     for (const override of [{ privacyMode: "local-only" }, { privacyMode: undefined },
       { ladder: { maxRung: "fast" } }, { ladder: { maxRung: "intelligent" } },
       { ladder: { maxRung: "ocr", maxEscalationShare: { aboveFast: 0.2 } } }]) {
@@ -852,6 +870,50 @@ describe("raster math on the OCR rung", () => {
     expect(await stage.readRasterMath(state, doc, [1], skips)).toEqual([]);
     expect(skips.get(1)).toEqual({ pageNumber: 1, outcome: "failed", fallbackText: true });
     expect(provider.read).toHaveBeenCalledTimes(1);
+  });
+
+  it("clamps a cost-capped run before admission and counts the unfunded pages apart from failures", async () => {
+    const { doc, provider } = setup();
+    doc.pageCount = 40;
+    const charge = pageCredits("ocr", 1);
+    const texts = new Map([1, 2, 3].map((page) => [page, native]));
+    const lastReport = () => vi.mocked(console.log).mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("[auto-math] read")).at(-1)!;
+    const run = async (run: Record<string, unknown>, maxCostCents: unknown) => {
+      const state = runState(doc, run, { ...pipeline, maxCostCents });
+      state.usageLedger.optionPageClass = () => "ocr";
+      state.artifactLedger.record(VISION_ROUTING_VERSION_SLOT, "v3");
+      const stage = harness().stage as any;
+      vi.spyOn(stage, "canonicalPageTexts").mockResolvedValue(texts);
+      const admit = vi.spyOn(stage, "admitMathReaderPages");
+      const skips = new Map();
+      const outputs = await stage.readRasterMath(state, doc, [1, 2, 3], skips);
+      return { state, outputs, skips, admit };
+    };
+    // Room for one page: one is admitted against the document's distinct-page allowance and sent; two are cost-capped.
+    const tight = await run({}, charge * 1.5);
+    expect(tight.admit.mock.calls[0]![2]).toEqual([1]);
+    expect(provider.read).toHaveBeenCalledTimes(1);
+    expect(provider.read.mock.calls[0]![0].pages).toHaveLength(1);
+    expect(tight.outputs.map((output: { pageNumber: number }) => output.pageNumber)).toEqual([1]);
+    expect(lastReport()).toMatch(/dispatched=3 admitted=1 accepted=1 rejected=0 failed=0 costCapped=2 /);
+    // The unfunded pages keep their text (the recogniser's read), and nothing stays held against the cap.
+    expect([...tight.skips.keys()]).toEqual([2, 3]);
+    expect(costCapCentsInFlight(tight.state.usageLedger)).toBe(0);
+    expect(tight.state.usageLedger.pendingBillableCents).toBeLessThanOrEqual(charge * 1.5);
+    // Nothing left, or a cap that cannot be read: no admission, no render, no read, and no page counted as failed.
+    for (const [spentCents, cap] of [[charge * 2, charge * 2], [0, Number.NaN], [Number.NaN, 5], ["unknown", 5], [0, -5]] as const) {
+      provider.read.mockClear();
+      const none = await run({ spentCents }, cap);
+      expect(none.admit, `${spentCents}/${cap}`).not.toHaveBeenCalled();
+      expect(provider.read, `${spentCents}/${cap}`).not.toHaveBeenCalled();
+      expect(none.outputs).toEqual([]);
+      expect(lastReport(), `${spentCents}/${cap}`).toMatch(/admitted=0 accepted=0 rejected=0 failed=0 costCapped=3 formulas=0 stop=cost-cap$/);
+    }
+    // An uncapped run is untouched.
+    provider.read.mockClear();
+    const open = await run({}, null);
+    expect(open.admit.mock.calls[0]![2]).toEqual([1, 2, 3]);
+    expect(lastReport()).toMatch(/admitted=3 accepted=3 rejected=0 failed=0 costCapped=0 /);
   });
 
   it("reserves the existing encoding cap for strong evidence before filling remaining slots", async () => {

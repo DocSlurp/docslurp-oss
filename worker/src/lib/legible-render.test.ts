@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { DopplerPageFactsDocument } from "./doppler-page-facts.js";
 import {
-  LEGIBLE_RENDER_MAX_LONG_EDGE_PX, legibleLongEdge, legibleRenderEnabled, legibleRenderMaxPages, legibleRenderTargets,
+  LEGIBLE_RENDER_MAX_LONG_EDGE_PX, LegibleRenderConfigurationError, assertLegibleRenderConfiguration, legibleLongEdge,
+  legibleRenderEnabled, legibleRenderMaxPages, legibleRenderPlan, legibleRenderTargets,
 } from "./legible-render.js";
 
 interface PageConfig {
@@ -110,14 +111,40 @@ describe("legibleRenderTargets", () => {
 });
 
 describe("settings", () => {
-  it("defaults on, and reads the switch and the page cap strictly", () => {
+  it("defaults on, and reads the switch and the page cap", () => {
     expect(legibleRenderEnabled({})).toBe(true);
-    expect(legibleRenderEnabled({ DOCSLURP_LEGIBLE_RENDER: " OFF " })).toBe(false);
+    expect(legibleRenderEnabled({ DOCSLURP_LEGIBLE_RENDER: "" })).toBe(true);
+    expect(legibleRenderEnabled({ DOCSLURP_LEGIBLE_RENDER: " off " })).toBe(false);
     expect(legibleRenderEnabled({ DOCSLURP_LEGIBLE_RENDER: "on" })).toBe(true);
     expect(legibleRenderMaxPages({})).toBe(2_000);
+    expect(legibleRenderMaxPages({ DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: " " })).toBe(2_000);
     expect(legibleRenderMaxPages({ DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: "150" })).toBe(150);
-    for (const bad of ["-1", "1.5", "many", "1000000"]) {
-      expect(legibleRenderMaxPages({ DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: bad })).toBe(2_000);
-    }
+    expect(legibleRenderMaxPages({ DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: "0" })).toBe(0);
+    expect(legibleRenderMaxPages({ DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: "100000" })).toBe(100_000);
+    expect(assertLegibleRenderConfiguration({})).toEqual({ enabled: true, maxPages: 2_000 });
+    expect(assertLegibleRenderConfiguration({ DOCSLURP_LEGIBLE_RENDER: "off", DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: "40" })).toEqual({ enabled: false, maxPages: 40 });
+  });
+
+  // Each of these used to leave the policy on.
+  it.each(["false", "0", "no", "OFF", "Off", "disabled", "true", "1", "yes", "ON", "off,", "of"])("refuses DOCSLURP_LEGIBLE_RENDER=%s", (bad) => {
+    const env = { DOCSLURP_LEGIBLE_RENDER: bad };
+    expect(() => legibleRenderEnabled(env)).toThrow(LegibleRenderConfigurationError);
+    expect(() => assertLegibleRenderConfiguration(env)).toThrow(/DOCSLURP_LEGIBLE_RENDER=.* is not valid; set on or off/);
+    expect(() => legibleRenderPlan(docFacts([[1, { widthPt: 612, heightPt: 782, chars: 8_100 }]]), {}, env)).toThrow(LegibleRenderConfigurationError);
+  });
+
+  // Each of these used to become 2,000 pages.
+  it.each(["-1", "1e3", "200000", "100001", "abc", "1.5", "many", "1000000", "+5", "0x10", "2,000", "007", "5 pages", "Infinity", "NaN"])(
+    "refuses DOCSLURP_LEGIBLE_RENDER_MAX_PAGES=%s", (bad) => {
+      const env = { DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: bad };
+      expect(() => legibleRenderMaxPages(env)).toThrow(LegibleRenderConfigurationError);
+      expect(() => assertLegibleRenderConfiguration(env)).toThrow(/DOCSLURP_LEGIBLE_RENDER_MAX_PAGES=.* is not valid; set a whole number from 0 to 100000/);
+      expect(() => legibleRenderPlan(docFacts([[1, { widthPt: 612, heightPt: 782, chars: 8_100 }]]), {}, env)).toThrow(LegibleRenderConfigurationError);
+    });
+
+  it("checks the page cap at startup even when the policy is off, and does not echo a long value", () => {
+    expect(() => assertLegibleRenderConfiguration({ DOCSLURP_LEGIBLE_RENDER: "off", DOCSLURP_LEGIBLE_RENDER_MAX_PAGES: "-1" })).toThrow(LegibleRenderConfigurationError);
+    const error = (() => { try { legibleRenderEnabled({ DOCSLURP_LEGIBLE_RENDER: "x".repeat(500) }); } catch (caught) { return caught as Error; } })();
+    expect(error?.message.length).toBeLessThan(160);
   });
 });

@@ -203,5 +203,7 @@ the release after that refuses the deprecated names with a `400` naming the repl
   measured in the parser VM before the read. A target never exceeds a 2,048 px long edge, the reader's own edge or a
   scan's native pixels (a low-resolution scan is never upsampled), and a change under ten percent is dropped, so
   ordinary pages keep the same render and cache key. At most `DOCSLURP_LEGIBLE_RENDER_MAX_PAGES` pages of one document
-  (default 2000) are rendered larger; `DOCSLURP_LEGIBLE_RENDER=off` turns the policy off. A larger render costs more
-  render time and image tokens on the pages it applies to. Page counts and prices do not depend on it.
+  (default 2000) are rendered larger; `DOCSLURP_LEGIBLE_RENDER=off` turns the policy off. Both settings are read
+  strictly: the switch is `on` or `off`, the cap is a plain whole number from 0 to 100000, and the worker refuses to
+  start on any other value (`false`, `0`, `-1`, `1e3`) instead of falling back to the default. A larger render costs
+  more render time and image tokens on the pages it applies to. Page counts and prices do not depend on it.

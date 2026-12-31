@@ -1315,6 +1315,109 @@ class ColumnOrderTest(unittest.TestCase):
         for items in (few, cells):
             self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in items], True)), 1)
 
+    def test_a_footnote_under_the_longer_column_stays_with_it(self):
+        # The first column of the export handbook runs ten lines longer than the second and closes with a one-line
+        # footnote set 1.6 line heights below it: the footnote is that column's last line, not the page's footer.
+        def page(long_x, short_x):
+            long = [_line(f'controls line {index}', *long_x, 100 + 20 * index) for index in range(40)]
+            note = [_line('1 Leather jackets are not a controlled item.', long_x[0], long_x[1] - 30, long[-1]['box'][3] + 24)]
+            short = [_line(f'licences line {index}', *short_x, 100 + 20 * index) for index in range(30)]
+            return long, note, short
+        for rtl, long_x, short_x in ((False, (50, 330), (370, 650)), (True, (370, 650), (50, 330))):
+            with self.subTest(rtl=rtl):
+                long, note, short = page(long_x, short_x)
+                read = self.read(long + short + note, rtl).replace('\n\n', '\n').split('\n')
+                self.assertEqual(read, [item['text'] for item in long + note + short])
+        # Under the shorter column the line is set apart from that column too: it closes the page.
+        long, note, short = page((370, 650), (50, 330))
+        read = self.read(long + short + note).replace('\n\n', '\n').split('\n')
+        self.assertEqual(read, [item['text'] for item in short + long + note])
+
+    def test_a_heading_over_the_column_that_starts_higher_stays_with_it(self):
+        # One column starts four lines above the other, under a one-line heading of its own set 1.6 line heights
+        # above its text: the heading opens that column, not the page.
+        for rtl, high_x, low_x in ((False, (370, 650), (50, 330)), (True, (50, 330), (370, 650))):
+            with self.subTest(rtl=rtl):
+                heading = [_line('Returning a leather jacket', high_x[0], high_x[1] - 60, 100)]
+                high = [_line(f'returns line {index}', *high_x, 139 + 20 * index) for index in range(26)]
+                low = [_line(f'orders line {index}', *low_x, 199 + 20 * index) for index in range(23)]
+                read = self.read(heading + high + low, rtl).replace('\n\n', '\n').split('\n')
+                self.assertEqual(read, [item['text'] for item in low + heading + high])
+
+    def test_page_furniture_over_level_columns_reads_before_and_after_them(self):
+        # Columns that start and end level: a running header over one of them and a page number under the other are
+        # the page's, and read before and after both columns.
+        header = [_line('MVIDIA export handbook', 50, 250, 60)]
+        left = self.column('left', 50, 330, 20)
+        right = self.column('right', 370, 650, 19)
+        number = [_line('311', 620, 650, left[-1]['box'][3] + 26)]
+        for rtl in (False, True):
+            with self.subTest(rtl=rtl):
+                parts = self.read(left + right + header + number, rtl).split('\n\n')
+                first, second = (right, left) if rtl else (left, right)
+                self.assertEqual(parts, ['MVIDIA export handbook', '\n'.join(item['text'] for item in first),
+                                         '\n'.join(item['text'] for item in second), '311'])
+
+    def test_closely_set_table_of_ragged_cells_keeps_its_rows(self):
+        # A manifest of thirty rows, a description and a remark, set 4 to 10 pixels apart: most descriptions fill
+        # their cell (so the first column looks justified), the remarks end where they end. Row by row, as a table.
+        rows = []
+        for index in range(30):
+            gutter = (4, 6, 8, 10)[index % 4]
+            description_end = 330 - (0, 0, 0, 0, 0, 20, 0, 60, 0, 0)[index % 10]
+            remark_end = 650 - (120, 30, 0, 75, 150, 0, 45)[index % 7]
+            rows += [_line(f'GPU pallet {index}', 50, description_end, 100 + 20 * index),
+                     _line(f'hold for inspection {index}', 330 + gutter, remark_end, 100 + 20 * index)]
+        for rtl in (False, True):
+            with self.subTest(rtl=rtl):
+                # Right to left the page is mirrored: descriptions on the right, every cell ragged on its left.
+                items = [dict(item, box=[700 - item['box'][2], item['box'][1], 700 - item['box'][0], item['box'][3]]) for item in rows] if rtl else rows
+                self.assertEqual(self.read(items, rtl).split('\n'), [f'GPU pallet {index} hold for inspection {index}' for index in range(30)])
+
+    def test_closely_set_justified_columns_with_paragraph_ends_read_one_after_another(self):
+        # Justified text on one baseline grid pairs line for line as a table's rows do, but fills both columns: only
+        # the lines that end a paragraph stop short.
+        def justified(prefix, x0, x1, short):
+            return [_line(f'{prefix} line {index}', x0, x1 - (110 if index % 6 == short else 0), 100 + 20 * index) for index in range(30)]
+        for rtl in (False, True):
+            with self.subTest(rtl=rtl):
+                items = justified('left', 50, 330, 4) + justified('right', 338, 650, 2)
+                if rtl:   # right to left, lines start at the right and paragraphs end short on the left
+                    items = [dict(item, box=[700 - item['box'][2], item['box'][1], 700 - item['box'][0], item['box'][3]]) for item in items]
+                text = self.read(items, rtl)
+                self.assertLess(text.index('left line 29'), text.index('right line 0'))
+                self.assertEqual(len(text.split('\n\n')), 2)
+
+    def test_crossing_boxes_out_of_step_are_read_once(self):
+        # A tall box and a short one beside it both cross the gutter; the tall one starts higher and centres lower.
+        columns = self.column('left', 50, 330, 30) + self.column('right', 370, 650, 30)
+        crossing = [_line('MVIDIA', 300, 400, 280, 80), _line('GPU', 300, 400, 290, 12)]
+        module = _load_module()
+        for rtl in (False, True):
+            with self.subTest(rtl=rtl):
+                regions = module.reading_regions([dict(item) for item in columns + crossing], rtl)
+                self.assertEqual(sorted(entry['text'] for region in regions for entry in region), sorted(item['text'] for item in columns + crossing))
+
+    def test_rows_take_each_box_by_the_nearest_extent(self):
+        module = _load_module()
+        import random
+        rng = random.Random(11)
+        for trial in range(50):
+            rows, top = [], 0
+            for row in range(rng.randint(1, 12)):
+                top += rng.randint(10, 60)
+                rows.append([{'box': [0, top + rng.randint(0, 5), 10, top + rng.randint(8, 30)]} for _ in range(rng.randint(1, 3))])
+                top = max(entry['box'][3] for entry in rows[-1])
+            extents = [(min(e['box'][1] for e in row), max(e['box'][3] for e in row)) for row in rows]
+            entries = [entry for row in rows for entry in row]
+            entries += [{'box': [0, y, 10, y + rng.choice((1, 15, 90))]} for y in (rng.randint(-40, top + 40) for _ in range(40))]
+            expected = [[] for _ in rows]
+            for entry in entries:
+                centre = (entry['box'][1] + entry['box'][3]) / 2
+                expected[min(range(len(rows)), key=lambda k: 0 if extents[k][0] <= centre <= extents[k][1]
+                             else min(abs(centre - extents[k][0]), abs(centre - extents[k][1])))].append(entry)
+            self.assertEqual(module._assign_to_rows(entries, rows), [row for row in expected if row], trial)
+
     def test_rows_that_break_across_every_column_stay_rows(self):
         # Two wide cells per row, rows separated by gaps across both: a table of prose cells, read row by row.
         items = []
@@ -1348,6 +1451,33 @@ class ColumnOrderTest(unittest.TestCase):
         self.assertGreater(len(grid), module.ORDER_MAX_BOXES)
         self.assertEqual(len(module.reading_regions([{'box': item['box']} for item in grid])), 1)
 
+    def test_many_rows_and_crossing_boxes_finish_quickly(self):
+        module = _load_module()
+        import random
+
+        def page(count, crossing, step, stagger):
+            # Two columns just under the box bound, a tenth of the rows one box across both. A step over a line and a
+            # half makes every line a row of its own; staggered baselines keep the rows from pairing as a table's.
+            rng, items, row = random.Random(1), [], 0
+            while len(items) < count:
+                top = 10 + step * row
+                row += 1
+                if rng.random() < crossing:
+                    items.append(_line(f'x{row}', 50, 650, top))
+                else:
+                    items += [_line(f'a{row}', 50, 330, top), _line(f'b{row}', 370, 650, top + stagger * (row % 2))]
+            return items[:count]
+        for crossing in (0.0, 0.05, 0.1):
+            for step in (18, 26, 40):
+                for stagger in (0, 9):
+                    with self.subTest(crossing=crossing, step=step, stagger=stagger):
+                        items = page(3900, crossing, step, stagger)
+                        self.assertLessEqual(len(items), module.ORDER_MAX_BOXES)
+                        start = time.monotonic()
+                        regions = module.reading_regions([dict(item) for item in items])
+                        self.assertLess(time.monotonic() - start, 1.5)
+                        self.assertEqual(sorted(entry['text'] for region in regions for entry in region), sorted(item['text'] for item in items))
+
     def test_every_box_is_read_exactly_once(self):
         module = _load_module()
         heading = [_line('Heading across both columns', 50, 650, 80)]
@@ -1370,16 +1500,24 @@ class ColumnOrderTest(unittest.TestCase):
         module = _load_module()
         import random
         rng = random.Random(7)
-        for trial in range(200):
+        for trial in range(500):
             items = []
             # Up to four columns of ragged blocks, with stray headings, labels and page furniture thrown across them.
+            # The later trials set the columns evenly, some closely, and give a column a heading above its first line
+            # or a footnote under its last, set apart by a line and a half or more.
+            tidy = trial >= 200
             edges = sorted(rng.sample(range(40, 700, 20), rng.randint(2, 5)))
             for index, (x0, x1) in enumerate(zip(edges, edges[1:])):
                 top = rng.randint(60, 140)
+                if tidy and rng.random() < 0.4:
+                    items.append(_line(f'h{index}', x0, x1 - rng.choice((8, 60, 150)), top - rng.choice((4, 18, 24, 30, 50))))
                 for line in range(rng.randint(0, 30)):
-                    top += rng.choice((20, 20, 20, 34, 60))
-                    items.append(_line(f'c{index}-{line}', x0 + rng.choice((0, 0, 6)), x1 - rng.choice((8, 8, 30, 90)), top))
-            for extra in range(rng.randint(0, 6)):
+                    top += rng.choice((20, 20, 20, 20, 20, 20, 44) if tidy else (20, 20, 20, 34, 60))
+                    items.append(_line(f'c{index}-{line}', x0 + (0 if tidy else rng.choice((0, 0, 6))),
+                                       x1 - (rng.choice((2, 8, 8, 8, 8, 90)) if tidy else rng.choice((8, 8, 30, 90))), top))
+                if tidy and rng.random() < 0.4:
+                    items.append(_line(f'f{index}', x0, x1 - rng.choice((8, 60, 150)), top + 15 + rng.choice((8, 23, 24, 30, 50))))
+            for extra in range(rng.randint(0, 2 if tidy else 6)):
                 x0 = rng.randint(20, 500)
                 items.append(_line(f'x{extra}', x0, x0 + rng.choice((25, 120, 400, 640)), rng.randint(20, 760), rng.choice((15, 15, 40))))
             for rtl in (False, True):

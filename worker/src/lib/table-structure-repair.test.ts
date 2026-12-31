@@ -120,6 +120,70 @@ describe("a currency symbol read as its own column", () => {
     ragged[2]!.cells.pop();
     expect(joinSymbolColumns(ragged)).toBeNull();
   });
+
+  it("never gives a trailing symbol to the figure on its right", () => {
+    // A German MVIDIA order: the price's symbol trails it, and the quantity beside it must not become a price.
+    const order = [
+      head("Artikel", "Preis", "", "Menge"),
+      body("Lederjacke", "899,00", "€", "3"),
+      body("GPU", "4.500,00", "€", "12"),
+    ];
+    expect(joinSymbolColumns(order)).toBeNull();
+    expect(repairTableStructure(order)).toEqual({ tables: [order], repairs: [] });
+    // The same without a header row, and with one row only ambiguous.
+    expect(joinSymbolColumns([body("A", "100", "€", "5"), body("B", "200", "€", "7")])).toBeNull();
+    expect(joinSymbolColumns([body("A", "100", "€", "5")])).toBeNull();
+    expect(joinSymbolColumns([head("Artikel", "Preis", "", "Menge"), body("Lederjacke", "n/a", "", "3"), body("GPU", "4.500,00", "€", "12")])).toBeNull();
+    // A label over the price and its symbol leaves the symbol with the price: the quantity is still not joined.
+    expect(joinSymbolColumns([head("Artikel", ["Preis", 2], "Menge"), ...order.slice(1)])).toBeNull();
+    // A cell spanning more than the pair, or an empty one over it, settles nothing.
+    expect(joinSymbolColumns([head("Artikel", "Preis", ["", 2]), ...order.slice(1)])).toBeNull();
+    expect(joinSymbolColumns([head("Artikel", ["Bestellung", 3]), ...order.slice(1)])).toBeNull();
+    expect(joinSymbolColumns([body(["Bestellung 4471", 4]), ...order.slice(1)])).toBeNull();
+  });
+
+  it("joins a symbol beside a figure on its left only when its side is settled", () => {
+    // A label over exactly the symbol and its amount.
+    const labelled = [
+      head("Artikel", "Menge", ["Preis", 2]),
+      body("Lederjacke", "3", "€", "899,00"),
+      body("GPU", "12", "€", "4.500,00"),
+    ];
+    expect(shape(joinSymbolColumns(labelled)!)).toEqual(["Artikel|Menge|Preis", "Lederjacke|3|€899,00", "GPU|12|€4.500,00"]);
+    // The figure on the left takes its own symbol from the column before it, so this one cannot trail it.
+    const filing = [
+      head("Shipping manifest", "", "Declared", "", "Insured"),
+      body("Leather jackets (bulk)", "$", "4,395", "$", "435"),
+      body("H100 pallets", "", "4,796", "", "825"),
+      body("Total", "$", "12,017", "$", "2,124"),
+    ];
+    const joined = joinSymbolColumns(filing)!;
+    expect(shape(joined)).toEqual(["Shipping manifest|Declared|Insured", "Leather jackets (bulk)|$4,395|$435", "H100 pallets|4,796|825", "Total|$12,017|$2,124"]);
+    expect(values([joined]).join("")).toBe(values([filing]).join(""));
+    // In a row whose left figure has no symbol of its own, the side stays open: only the first pair is joined.
+    const open = filing.map((row) => ({ ...row, cells: row.cells.map((c) => ({ ...c })) }));
+    open[2]!.cells[3]!.t = "$";
+    expect(shape(joinSymbolColumns(open)!)).toEqual(["Shipping manifest|Declared||Insured", "Leather jackets (bulk)|$4,395|$|435", "H100 pallets|4,796|$|825", "Total|$12,017|$|2,124"]);
+  });
+
+  it("checks a cell against the amount pattern in linear time", () => {
+    // Eight symbol columns, each beside a cell that almost is a figure: digits, a long run of spaces, then a letter.
+    for (const space of [" ", "\u00a0"]) {
+      const almost = `1${space.repeat(16_000)}x`;
+      const rows = [body("H100", ...Array.from({ length: 8 }, () => ["$", almost]).flat()), body("H200", ...Array.from({ length: 8 }, () => ["$", almost]).flat())];
+      const started = performance.now();
+      expect(joinSymbolColumns(rows)).toBeNull();
+      expect(repairTableStructure(rows).repairs).toEqual([]);
+      expect(performance.now() - started).toBeLessThan(500);
+    }
+    // Short cells take the pattern itself: spaced digit groups, footnote marks and closing signs are still figures.
+    const figures = ["1 234,50", "(143)", "(143 )", "12 %", "4,395 ¹", "—", "+ 7.5", "1\u00a0234\u00a0567"];
+    const read = [head("GPU", ["Declared value", 2]), ...figures.map((figure) => body("H100", "$", figure))];
+    expect(shape(joinSymbolColumns(read)!).slice(1)).toEqual(figures.map((figure) => `H100|$${figure}`));
+    for (const text of ["1 x", "12 pallets", "1 234 x", "( )", "1".repeat(65), `1${" 1".repeat(40)}`]) {
+      expect(joinSymbolColumns([head("GPU", ["Declared value", 2]), body("H100", "$", text)])).toBeNull();
+    }
+  });
 });
 
 describe("two tables read side by side as one", () => {
@@ -169,6 +233,29 @@ describe("two tables read side by side as one", () => {
     const empty = fused();
     empty.pop();
     expect(splitSideBySideTables(empty)).toBeNull();
+  });
+
+  it("leaves one table whose entries lack a counterpart in some rows", () => {
+    // Domestic and export lines of one MVIDIA order: two entries have no export line, and the totals pair again.
+    const order = [
+      head("Item", "Units", "Price", "Export item", "Units", "Price"),
+      body("RTX jackets", "10", "5", "RTX jackets (EU)", "3", "9"),
+      body("Cables", "20", "6", "", "", ""),
+      body("Racks", "2", "600", "", "", ""),
+      body("Total", "32", "611", "Total", "3", "9"),
+    ];
+    expect(splitSideBySideTables(order)).toBeNull();
+    expect(repairTableStructure(order)).toEqual({ tables: [order], repairs: [] });
+    // The same with the gap on the other half, and with any number of unpaired rows before the paired one.
+    const mirrored = order.map((row) => ({ ...row, cells: [...row.cells.slice(3), ...row.cells.slice(0, 3)] }));
+    expect(splitSideBySideTables(mirrored)).toBeNull();
+    expect(splitSideBySideTables([...order.slice(0, 4), body("Risers", "4", "30", "", "", ""), order[4]!])).toBeNull();
+    // Once the shorter table has run out and nothing pairs again, the halves are tables of their own.
+    const ranOut = [...order.slice(0, 4), body("Total", "32", "611", "", "", "")];
+    expect(splitSideBySideTables(ranOut)!.map(shape)).toEqual([
+      ["Item|Units|Price", "RTX jackets|10|5", "Cables|20|6", "Racks|2|600", "Total|32|611"],
+      ["Export item|Units|Price", "RTX jackets (EU)|3|9"],
+    ]);
   });
 });
 

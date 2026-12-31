@@ -18,7 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { ladderForbidsVision, pageCredits, poolMemberForBackend, priceAiUsageEvent } from "@docslurp/shared";
+import { ladderForbidsVision, pageCredits, poolMemberForBackend, priceAiUsageEvent, speedBoostMultiplier } from "@docslurp/shared";
 
 import {
   autoScanPageImageReaderProvider,
@@ -36,7 +36,7 @@ import {
 import type { UsageEvent } from "../models.js";
 import { modelImageTarget } from "../lib/raster-fit.js";
 import { collapseRunawayRepeats } from "../lib/runaway-repeats.js";
-import { costCapPagesRemaining, isCostCapExceeded } from "../pipeline/checkpoints.js";
+import { costCapPagesRemaining, isCostCapExceeded, reserveCostCapCents } from "../pipeline/checkpoints.js";
 import { RunPolicyError } from "../lib/document-failure.js";
 import { SpendCheckUnavailableError } from "../db/spend-check.js";
 import { UnfundedPagesError } from "../pipeline/page-basis.js";
@@ -48,7 +48,7 @@ import { OcrRefusedError } from "./mode.js";
 import { processPageReaderOrgBudget, type PageReaderOrgBudget } from "./page-reader-budget.js";
 import { logPageReaderWarmSummary, pageReaderReadyNow, pageReaderWarmGate, pageReaderWarmPolicy, recordPageReaderWarmRouting, releasePageReaderWarmReservation } from "./page-reader-warm.js";
 import { visionPageReaderRegionAllowed } from "../stages/vision-page-reader.js";
-import { autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages, autoScanReadSetAside, autoScanReaderAllows, ocrPageReaderMaxPages, ocrPageReaderMode, ocrPageReaderOrgDailyMaxCostCents, OCR_PAGE_READER_METRIC, pageReaderAllowedForPrivacy, type OcrPageReaderMode } from "./page-reader-mode.js";
+import { autoScanPageReaderTableMode, autoScanPageReaderWarmMinPages, autoScanReadSetAside, autoScanReaderAllows, ocrPageReaderMaxPages, ocrPageReaderMode, ocrPageReaderOrgDailyMaxCostCents, OCR_PAGE_READER_METRIC, pageReaderAllowedForPrivacy, runCarriesCostCap, type OcrPageReaderMode } from "./page-reader-mode.js";
 
 export * from "./page-reader-mode.js";
 
@@ -357,11 +357,30 @@ export interface PageImageReadUse {
   onRead(page: PageImageInput, read: { text: string; inputTokens: number; outputTokens: number }): void;
 }
 
-/** The billed page charge one read on this route can add (usage-ledger.ts chargeOcrPage / chargeRichPage), in cents. */
-function readerPageChargeCents(ledger: PageReaderContext["state"]["usageLedger"], metric: string): number {
+/**
+ * The next page charge a read on this route adds to the run's spend, in cents: the charge the usage ledger buffers for it
+ * (usage-ledger.ts chargeOcrPage / chargeRichPage), the page class price times the run's speed boost multiplier. The cost
+ * cap clamp divides by this and the reservation holds it, so both follow what the ledger bills; page-reader.test.ts
+ * compares it with the ledger's own charge on plain and boosted runs. A ledger whose boost cannot be read prices NaN,
+ * which funds no page.
+ */
+export function readerPageChargeCents(ledger: PageReaderContext["state"]["usageLedger"], metric: string): number {
   const option = ledger.optionPageClass?.();
-  if (option) return pageCredits(option, 1);
-  return pageCredits(OCR_PAGE_READ_METRICS.has(metric) && ledger.ocrPageClass?.() !== false ? "ocr" : "rich", 1);
+  const base = pageCredits(option ?? (OCR_PAGE_READ_METRICS.has(metric) && ledger.ocrPageClass?.() !== false ? "ocr" : "rich"), 1);
+  const boost: unknown = ledger.speedBoost;
+  if (typeof boost !== "boolean") return Number.NaN;
+  return base * speedBoostMultiplier(boost);
+}
+
+/**
+ * Pages of this route a run can still be sent under its cost cap right now: Infinity without a cap, else the cap's
+ * remaining spend, less what this process holds for reader pages in flight, at the route's next page charge
+ * (checkpoints.ts costCapPagesRemaining). Callers use it to skip work (a warm start, renders, an admission) for pages the
+ * clamp in readPageImagesWithProvider would not send; that clamp and its hold remain what binds.
+ */
+export function pageReaderCostCapPagesRemaining(state: PageReaderContext["state"], metric: string): number {
+  if (!runCarriesCostCap(state.run?.pipeline)) return Number.POSITIVE_INFINITY;
+  return costCapPagesRemaining(state as WorkflowState, readerPageChargeCents(state.usageLedger, metric));
 }
 
 /**
@@ -433,11 +452,12 @@ export async function readPageImagesWithProvider(
     console.warn(`${use.logTag} budget spent document=${ctx.documentId} max=${ctx.maxPages}: ${ready.length - allowed} pages are not sent`);
     ready.length = allowed;
   }
-  // A cost-capped run sends no more pages than its remaining spend pays for at this route's page charge (a page the
-  // run already charged still counts one: the bound errs toward fewer reads, never past the cap).
-  const funded = (run.pipeline?.maxCostCents ?? 0) > 0
-    ? costCapPagesRemaining(ctx.state as WorkflowState, readerPageChargeCents(ctx.state.usageLedger, use.metric))
-    : Number.POSITIVE_INFINITY;
+  // A cost-capped run sends no more pages than its remaining spend pays for at this route's next page charge, less the
+  // pages other batches of this run hold in flight in this process (a page the run already charged still counts one:
+  // the bound errs toward fewer reads, never past the cap).
+  const capped = runCarriesCostCap(run.pipeline);
+  const pageChargeCents = capped ? readerPageChargeCents(ctx.state.usageLedger, use.metric) : 0;
+  const funded = capped ? costCapPagesRemaining(ctx.state as WorkflowState, pageChargeCents) : Number.POSITIVE_INFINITY;
   if (ready.length > funded) {
     bump(summary.skipped, "cost-cap", ready.length - funded);
     console.warn(`${use.logTag} cost cap document=${ctx.documentId}: ${ready.length - funded} of ${ready.length} pages are not sent`);
@@ -446,160 +466,170 @@ export async function readPageImagesWithProvider(
   if (!ready.length) return logSummary(summary, ctx, use);
   // Reserve before awaiting the warm gate so concurrent calls cannot pass the document budget together.
   sent.set(ctx.documentId, (sent.get(ctx.documentId) ?? 0) + ready.length);
+  // Likewise the cap: these pages' charges are held, with no await since the clamp, until each page settles. A page
+  // that is read has its charge in the ledger's pending spend by then; one that failed or was never sent gives its hold
+  // back. The `finally` below returns whatever is still held however this call ends.
+  const releaseCapHold = capped ? reserveCostCapCents(ctx.state.usageLedger, ready.length * pageChargeCents) : null;
+  try {
 
-  // Only pages this document can actually send may contribute to a paid start. A cold reader leaves the
-  // recogniser's text in place and uses none of the reserved document pages.
-  const requireReady = use.requireReady || use.ocrWarmMinPages !== undefined;
-  if (use.ocrWarmMinPages !== undefined) {
-    const gate = await pageReaderWarmGate(provider, {
-      state: ctx.state, logTag: use.logTag, minPages: use.ocrWarmMinPages,
-      orgDailyMaxCostCents: ctx.orgDailyMaxCostCents ?? ocrPageReaderOrgDailyMaxCostCents(),
-    }, ready.length);
-    if (gate !== "ready") {
-      release(sent, ctx.documentId, ready.length);
-      bump(summary.skipped, gate === "warming" ? "reader-warming" : gate === "below-threshold" ? "reader-below-threshold" : "reader-unavailable", ready.length);
-      recordPageReaderWarmRouting(provider, scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", ready.length);
-      logPageReaderWarmSummary(provider, scope, "ocr", ctx.documentId, use.logTag);
-      return logSummary(summary, ctx, use);
+    // Only pages this document can actually send may contribute to a paid start. A cold reader leaves the
+    // recogniser's text in place and uses none of the reserved document pages.
+    const requireReady = use.requireReady || use.ocrWarmMinPages !== undefined;
+    if (use.ocrWarmMinPages !== undefined) {
+      const gate = await pageReaderWarmGate(provider, {
+        state: ctx.state, logTag: use.logTag, minPages: use.ocrWarmMinPages,
+        orgDailyMaxCostCents: ctx.orgDailyMaxCostCents ?? ocrPageReaderOrgDailyMaxCostCents(),
+      }, ready.length);
+      if (gate !== "ready") {
+        release(sent, ctx.documentId, ready.length);
+        bump(summary.skipped, gate === "warming" ? "reader-warming" : gate === "below-threshold" ? "reader-below-threshold" : "reader-unavailable", ready.length);
+        recordPageReaderWarmRouting(provider, scope, gate === "warming" ? "hostedWhileWarming" : gate === "below-threshold" ? "hostedBelowThreshold" : "hostedUnavailable", ready.length);
+        logPageReaderWarmSummary(provider, scope, "ocr", ctx.documentId, use.logTag);
+        return logSummary(summary, ctx, use);
+      }
     }
-  }
 
-  for (let start = 0; start < ready.length; start += provider.maxPagesPerJob) {
-    ctx.signal?.throwIfAborted();
-    const chunk = ready.slice(start, start + provider.maxPagesPerJob);
-    if (readerCapacityStopped(ctx.state.usageLedger, provider, ctx.documentId)) {
-      bump(summary.skipped, "reader-capacity", ready.length - start);
-      console.warn(`${use.logTag} stopped document=${ctx.documentId}: the reader gave way at its capacity; ${ready.length - start} pages keep their fallback`);
-      release(sent, ctx.documentId, ready.length - start);
-      break;
-    }
-    if (isCostCapExceeded(ctx.state as WorkflowState)) {
-      bump(summary.skipped, "cost-cap", ready.length - start);
-      console.warn(`${use.logTag} stopped document=${ctx.documentId}: run cost cap reached`);
-      release(sent, ctx.documentId, ready.length - start);
-      break;
-    }
-    // The organization's daily reader spend, fleet-wide: admitted atomically with this job's reservation, or not sent.
-    let admission;
-    try {
-      admission = await admitJob(provider, ctx, run.orgId, chunk.length, use, requireReady === true);
-    } catch (error) {
-      release(sent, ctx.documentId, ready.length - start);
-      throw error;
-    }
-    if ("skip" in admission) {
-      bump(summary.skipped, admission.skip, ready.length - start);
-      // Never sent: the pages go back to the document's budget (a later batch may send them once the cap allows).
-      release(sent, ctx.documentId, ready.length - start);
-      break;
-    }
-    const { ticket, reservedCents } = admission;
-    let jobCostCents = 0;
-    // A job that throws may have run a VM it could not report (a lease that failed while booting, an abort): it keeps at
-    // least its reservation (unless the provider asserts otherwise, below), so cancelling jobs never releases spend the ledger did not see.
-    let jobFailed = true;
-    // Set only when the provider asserted the job gave way before any compute ran and it carried no cost: the ticket is
-    // released (settled at 0) instead. Anything unclear keeps the charge above.
-    let gaveWayBeforeCompute = false;
-    // Set only when the provider asserted the failed job's usage is everything it is charged: it settles at that.
-    let costComplete = false;
-    try {
-      const byKey = new Map<string, PageImageInput>();
-      const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(requireReady ? { requireReady: true } : {}),
-        ...(use.retryUnsentOnAnotherHost ? { retryUnsentOnAnotherHost: true } : {}), ...(use.declineTables ? { declineTables: true } : {}) };
-      for (const page of chunk) {
-        const key = randomUUID();
-        byKey.set(key, page);
-        job.pages.push({ key, imagePath: page.imagePath });
+    for (let start = 0; start < ready.length; start += provider.maxPagesPerJob) {
+      ctx.signal?.throwIfAborted();
+      const chunk = ready.slice(start, start + provider.maxPagesPerJob);
+      if (readerCapacityStopped(ctx.state.usageLedger, provider, ctx.documentId)) {
+        bump(summary.skipped, "reader-capacity", ready.length - start);
+        console.warn(`${use.logTag} stopped document=${ctx.documentId}: the reader gave way at its capacity; ${ready.length - start} pages keep their fallback`);
+        release(sent, ctx.documentId, ready.length - start);
+        break;
       }
-      summary.attempted += chunk.length;
-      summary.jobs += 1;
-      let response: { results: PageImageReadResult[]; usage: UsageEvent[] };
+      if (isCostCapExceeded(ctx.state as WorkflowState)) {
+        bump(summary.skipped, "cost-cap", ready.length - start);
+        console.warn(`${use.logTag} stopped document=${ctx.documentId}: run cost cap reached`);
+        release(sent, ctx.documentId, ready.length - start);
+        break;
+      }
+      // The organization's daily reader spend, fleet-wide: admitted atomically with this job's reservation, or not sent.
+      let admission;
       try {
-        response = await provider.read(job, ctx.signal);
+        admission = await admitJob(provider, ctx, run.orgId, chunk.length, use, requireReady === true);
       } catch (error) {
-        const tokens = recordProviderUsage(pageReaderUsageOf(error), provider, ctx, use.metric, { pages: chunk.length, outcome: "failed" });
-        jobCostCents += tokens.costCents;
-        costComplete = pageReaderCostComplete(error);
-        logAiUsage(provider, tokens, summary, use.metric);
-        rethrowIfTeardown(error);
-        if (ctx.signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
-            || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
-        const reason = jobFailureReason(error);
-        const capacity = reason === "capacity";
-        // A warm-start (requireReady) miss is a momentary race for a ready VM: it never stops the document, and a give-way
-        // there runs nothing, so it is released below. Any other capacity failure sends the rest of the document to its fallback.
-        if (capacity && !requireReady) stopReaderForCapacity(ctx.state.usageLedger, provider, ctx.documentId);
-        gaveWayBeforeCompute = capacity && pageReaderGaveWayBeforeCompute(error) && tokens.costCents === 0;
-        bump(summary.failed, reason, chunk.length);
-        for (const page of chunk) use.onFailed?.(page, reason);
-        console.warn(`${use.logTag} job failed document=${ctx.documentId} pages=${chunk.map((page) => page.pageNumber).join(",")} reason=${reason}: ${formatLogError(error)}`);
-        continue;
+        release(sent, ctx.documentId, ready.length - start);
+        throw error;
       }
-      const usage = (response as { usage?: unknown } | null)?.usage;
-      let results: Map<string, PageImageReadResult>;
+      if ("skip" in admission) {
+        bump(summary.skipped, admission.skip, ready.length - start);
+        // Never sent: the pages go back to the document's budget (a later batch may send them once the cap allows).
+        release(sent, ctx.documentId, ready.length - start);
+        break;
+      }
+      const { ticket, reservedCents } = admission;
+      let jobCostCents = 0;
+      // A job that throws may have run a VM it could not report (a lease that failed while booting, an abort): it keeps at
+      // least its reservation (unless the provider asserts otherwise, below), so cancelling jobs never releases spend the ledger did not see.
+      let jobFailed = true;
+      // Set only when the provider asserted the job gave way before any compute ran and it carried no cost: the ticket is
+      // released (settled at 0) instead. Anything unclear keeps the charge above.
+      let gaveWayBeforeCompute = false;
+      // Set only when the provider asserted the failed job's usage is everything it is charged: it settles at that.
+      let costComplete = false;
       try {
-        results = validatePageReadResults((response as { results?: unknown } | null)?.results, new Set(byKey.keys()), provider.maxMarkdownBytes,
-          { declineTables: use.declineTables === true });
-      } catch (error) {
-        const tokens = recordProviderUsage(usage, provider, ctx, use.metric, { pages: chunk.length, outcome: "failed" });
-        jobCostCents += tokens.costCents;
-        logAiUsage(provider, tokens, summary, use.metric);
-        bump(summary.failed, "invalid-response", chunk.length);
-        for (const page of chunk) use.onFailed?.(page, "invalid-response");
-        // Raw details go to telemetry only; the pages keep the caller's fallback.
-        console.error(`${use.logTag} response rejected document=${ctx.documentId} provider=${provider.id}: ${formatLogError(error)}`);
-        continue;
-      }
-      let tokens = recordProviderUsage(usage, provider, ctx, use.metric, { pages: chunk.length, outcome: "completed" });
-      jobCostCents += tokens.costCents;
-      jobFailed = false;
-      if (!tokens.inputTokens && !tokens.outputTokens) {
-        for (const result of results.values()) {
-          if (result.status !== "read") continue;
-          tokens = { ...tokens, inputTokens: tokens.inputTokens + (result.inputTokens ?? 0), outputTokens: tokens.outputTokens + (result.outputTokens ?? 0) };
+        const byKey = new Map<string, PageImageInput>();
+        const job: PageImageReadJob = { scope: { ...scope }, pages: [], ...(requireReady ? { requireReady: true } : {}),
+          ...(use.retryUnsentOnAnotherHost ? { retryUnsentOnAnotherHost: true } : {}), ...(use.declineTables ? { declineTables: true } : {}) };
+        for (const page of chunk) {
+          const key = randomUUID();
+          byKey.set(key, page);
+          job.pages.push({ key, imagePath: page.imagePath });
         }
-      }
-      logAiUsage(provider, tokens, summary, use.metric);
-      for (const [key, page] of byKey) {
-        const result = results.get(key);
-        if (!result) { bump(summary.failed, "missing"); use.onFailed?.(page, "missing"); continue; }
-        if (result.status === "failed") { bump(summary.failed, result.reason); use.onFailed?.(page, result.reason); continue; }
-        if (result.status === "declined") {
-          summary.declined = (summary.declined ?? 0) + 1;
-          use.onDeclined?.(page);
+        summary.attempted += chunk.length;
+        summary.jobs += 1;
+        let response: { results: PageImageReadResult[]; usage: UsageEvent[] };
+        try {
+          response = await provider.read(job, ctx.signal);
+        } catch (error) {
+          const tokens = recordProviderUsage(pageReaderUsageOf(error), provider, ctx, use.metric, { pages: chunk.length, outcome: "failed" });
+          jobCostCents += tokens.costCents;
+          costComplete = pageReaderCostComplete(error);
+          logAiUsage(provider, tokens, summary, use.metric);
+          rethrowIfTeardown(error);
+          if (ctx.signal?.aborted || error instanceof SpendCheckUnavailableError || error instanceof UnfundedPagesError
+              || error instanceof RunPolicyError || error instanceof OcrRefusedError) throw error;
+          const reason = jobFailureReason(error);
+          const capacity = reason === "capacity";
+          // A warm-start (requireReady) miss is a momentary race for a ready VM: it never stops the document, and a give-way
+          // there runs nothing, so it is released below. Any other capacity failure sends the rest of the document to its fallback.
+          if (capacity && !requireReady) stopReaderForCapacity(ctx.state.usageLedger, provider, ctx.documentId);
+          gaveWayBeforeCompute = capacity && pageReaderGaveWayBeforeCompute(error) && tokens.costCents === 0;
+          bump(summary.failed, reason, chunk.length);
+          for (const page of chunk) use.onFailed?.(page, reason);
+          console.warn(`${use.logTag} job failed document=${ctx.documentId} pages=${chunk.map((page) => page.pageNumber).join(",")} reason=${reason}: ${formatLogError(error)}`);
           continue;
         }
-        const { text, removedChars } = collapseRunawayRepeats(stripControlCharacters(result.markdown).trim());
-        if (removedChars) console.warn(`${use.logTag} runaway repeat cut document=${ctx.documentId} page=${page.pageNumber} removed_chars=${removedChars}`);
-        if (!text || use.acceptsText?.(text, page) === false) { summary.empty += 1; continue; }
-        use.onRead(page, { text, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0 });
-        // The OCR route's reader bills one OCR page, once per run: the recogniser's read of the page usually charged it
-        // already (the ledger dedups); a page nothing else read is charged now that it has text. The vision page reader
-        // (vision-extract) interprets the page: one Rich page, once per run.
-        const charge = { documentId: ctx.documentId, pageNumber: page.pageNumber, readBy: use.metric, model: provider.model };
-        if (OCR_PAGE_READ_METRICS.has(use.metric)) ctx.state.usageLedger.chargeOcrPage(charge);
-        else ctx.state.usageLedger.chargeRichPage(charge);
-        summary.replaced += 1;
-      }
-    } finally {
-      if (jobFailed && gaveWayBeforeCompute && (await releaseUnusedJob(ctx, ticket, run.orgId, reservedCents, use))) {
-        summary.released = (summary.released ?? 0) + 1;
-        // Nothing was read: the pages go back to the document's page budget too.
-        release(sent, ctx.documentId, chunk.length);
-      } else {
-        await settleJob(ctx, ticket, jobFailed && !costComplete ? Math.max(reservedCents, jobCostCents) : jobCostCents, use);
+        const usage = (response as { usage?: unknown } | null)?.usage;
+        let results: Map<string, PageImageReadResult>;
+        try {
+          results = validatePageReadResults((response as { results?: unknown } | null)?.results, new Set(byKey.keys()), provider.maxMarkdownBytes,
+            { declineTables: use.declineTables === true });
+        } catch (error) {
+          const tokens = recordProviderUsage(usage, provider, ctx, use.metric, { pages: chunk.length, outcome: "failed" });
+          jobCostCents += tokens.costCents;
+          logAiUsage(provider, tokens, summary, use.metric);
+          bump(summary.failed, "invalid-response", chunk.length);
+          for (const page of chunk) use.onFailed?.(page, "invalid-response");
+          // Raw details go to telemetry only; the pages keep the caller's fallback.
+          console.error(`${use.logTag} response rejected document=${ctx.documentId} provider=${provider.id}: ${formatLogError(error)}`);
+          continue;
+        }
+        let tokens = recordProviderUsage(usage, provider, ctx, use.metric, { pages: chunk.length, outcome: "completed" });
+        jobCostCents += tokens.costCents;
+        jobFailed = false;
+        if (!tokens.inputTokens && !tokens.outputTokens) {
+          for (const result of results.values()) {
+            if (result.status !== "read") continue;
+            tokens = { ...tokens, inputTokens: tokens.inputTokens + (result.inputTokens ?? 0), outputTokens: tokens.outputTokens + (result.outputTokens ?? 0) };
+          }
+        }
+        logAiUsage(provider, tokens, summary, use.metric);
+        for (const [key, page] of byKey) {
+          const result = results.get(key);
+          if (!result) { bump(summary.failed, "missing"); use.onFailed?.(page, "missing"); continue; }
+          if (result.status === "failed") { bump(summary.failed, result.reason); use.onFailed?.(page, result.reason); continue; }
+          if (result.status === "declined") {
+            summary.declined = (summary.declined ?? 0) + 1;
+            use.onDeclined?.(page);
+            continue;
+          }
+          const { text, removedChars } = collapseRunawayRepeats(stripControlCharacters(result.markdown).trim());
+          if (removedChars) console.warn(`${use.logTag} runaway repeat cut document=${ctx.documentId} page=${page.pageNumber} removed_chars=${removedChars}`);
+          if (!text || use.acceptsText?.(text, page) === false) { summary.empty += 1; continue; }
+          use.onRead(page, { text, inputTokens: result.inputTokens ?? 0, outputTokens: result.outputTokens ?? 0 });
+          // The OCR route's reader bills one OCR page, once per run: the recogniser's read of the page usually charged it
+          // already (the ledger dedups); a page nothing else read is charged now that it has text. The vision page reader
+          // (vision-extract) interprets the page: one Rich page, once per run.
+          const charge = { documentId: ctx.documentId, pageNumber: page.pageNumber, readBy: use.metric, model: provider.model };
+          if (OCR_PAGE_READ_METRICS.has(use.metric)) ctx.state.usageLedger.chargeOcrPage(charge);
+          else ctx.state.usageLedger.chargeRichPage(charge);
+          summary.replaced += 1;
+        }
+      } finally {
+        // This job's pages have settled (each read page was charged above): their hold on the cost cap goes back first.
+        releaseCapHold?.(chunk.length * pageChargeCents);
+        if (jobFailed && gaveWayBeforeCompute && (await releaseUnusedJob(ctx, ticket, run.orgId, reservedCents, use))) {
+          summary.released = (summary.released ?? 0) + 1;
+          // Nothing was read: the pages go back to the document's page budget too.
+          release(sent, ctx.documentId, chunk.length);
+        } else {
+          await settleJob(ctx, ticket, jobFailed && !costComplete ? Math.max(reservedCents, jobCostCents) : jobCostCents, use);
+        }
       }
     }
+    if (use.ocrWarmMinPages !== undefined) {
+      // A job the reader answered recorded its boot, so the start-up reservation goes back.
+      if (summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(provider, scope);
+      recordPageReaderWarmRouting(provider, scope, "reader", summary.replaced);
+      recordPageReaderWarmRouting(provider, scope, "hostedUnavailable", ready.length - summary.replaced);
+      logPageReaderWarmSummary(provider, scope, "ocr", ctx.documentId, use.logTag);
+    }
+    return logSummary(summary, ctx, use);
+  } finally {
+    releaseCapHold?.();
   }
-  if (use.ocrWarmMinPages !== undefined) {
-    // A job the reader answered recorded its boot, so the start-up reservation goes back.
-    if (summary.replaced + summary.empty + (summary.declined ?? 0) > 0) await releasePageReaderWarmReservation(provider, scope);
-    recordPageReaderWarmRouting(provider, scope, "reader", summary.replaced);
-    recordPageReaderWarmRouting(provider, scope, "hostedUnavailable", ready.length - summary.replaced);
-    logPageReaderWarmSummary(provider, scope, "ocr", ctx.documentId, use.logTag);
-  }
-  return logSummary(summary, ctx, use);
 }
 
 type OcrReadOptions = { compareRecognisedWords?: boolean } & Pick<PageImageReadUse, "ocrWarmMinPages" | "requireReady" | "requireCostEstimate" | "acceptsText" | "declineTables">;

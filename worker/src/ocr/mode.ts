@@ -18,7 +18,8 @@ import { OcrInfrastructureError } from "./infrastructure-error.js";
 import { ocrOrientationEnabled } from "./orientation-policy.js";
 
 import { sandboxedOcrProvider } from "../extractors/plugins.js";
-import { assertMathPageReaderConfiguration, assertOcrPageReaderConfiguration, assertVisionPageReaderConfiguration } from "./page-reader-mode.js";
+import { assertAutoReaderCostCappedRunsConfiguration, assertMathPageReaderConfiguration, assertOcrPageReaderConfiguration, assertVisionPageReaderConfiguration } from "./page-reader-mode.js";
+import { assertLegibleRenderConfiguration } from "../lib/legible-render.js";
 import { OCR_DEFAULT_MAX_LONG_EDGE } from "../lib/ocr-long-edge.js";
 
 export const OCR_MODES = ["vm", "local", "hosted", "off"] as const;
@@ -195,6 +196,9 @@ export function assertOcrConfiguration(env: NodeJS.ProcessEnv = process.env): Oc
   assertVisionPageReaderConfiguration(env);
   // The math page reader (DOCSLURP_MATH_PAGE_READER): refuses to start when on without a registered, ready math reader.
   assertMathPageReaderConfiguration(env);
+  // Whether the Auto readers serve cost-capped runs (DOCSLURP_AUTO_READER_COST_CAPPED_RUNS): refuses an unknown value.
+  assertAutoReaderCostCappedRunsConfiguration(env);
+  assertLegibleRenderConfiguration(env);
   const longEdge = ocrLongEdgeOptIn(env);
   if (longEdge !== null) {
     console.warn(

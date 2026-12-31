@@ -13,7 +13,8 @@ vi.mock("./vision-tables-guest.js", async (importOriginal) => {
 });
 
 import * as guestModule from "./vision-tables-guest.js";
-import { normalizedNativeTables, readVisionRegionTable, renderVisionTablePages, sanitizeVisionPageTables, type VisionTableStats } from "./vision-tables-vm.js";
+import { formatStructureRepairs, neutralizeReservedMarkers, normalizedNativeTables, readVisionRegionTable, regionTableParts, renderVisionTablePages, sanitizeVisionPageTables, type VisionTableStats } from "./vision-tables-vm.js";
+import { pageHoldsTable } from "../lib/table-region.js";
 import { GUEST_NODE_FLAGS } from "../sandbox/guest-node-flags.js";
 import { reconstructRasterTable } from "../routing/raster-table.js";
 import type { ExecutorDeps } from "../routing/executors/types.js";
@@ -266,6 +267,42 @@ describe("raster table reconstruction from seeded bounds", () => {
       const kept = await readVisionRegionTable(table, vmRunner(), undefined, { joinSymbolColumns: false });
       expect(kept?.repaired).toBeUndefined();
       expect(kept?.markup).toContain("<td>$</td><td>4,395</td>");
+    });
+
+    it("a trailing currency symbol is never joined to the quantity on its right", async () => {
+      const order = "<table><thead><tr><th>Artikel</th><th>Preis</th><th></th><th>Menge</th></tr></thead><tbody>" +
+        "<tr><td>Lederjacke</td><td>899,00</td><td>€</td><td>3</td></tr><tr><td>GPU</td><td>4.500,00</td><td>€</td><td>12</td></tr></tbody></table>";
+      const kept = await readVisionRegionTable(order, vmRunner());
+      expect(kept?.repaired).toBeUndefined();
+      expect(kept?.markup).toContain("<tr><td>Lederjacke</td><td>899,00</td><td>€</td><td>3</td></tr>");
+      expect(kept?.markup).toContain("<tr><td>GPU</td><td>4.500,00</td><td>€</td><td>12</td></tr>");
+    });
+
+    // A text-layer region read is compared cell by cell with the page's own table and may replace it: it is kept or
+    // refused as read, with only the header slips repaired before this repair existed.
+    it.each(["structureRepairs", "joinSymbolColumns"] as const)("a read compared with a text-layer table gets no structure repair (%s: false)", async (option) => {
+      const refusals: string[] = [];
+      const off = { [option]: false, onRefused: ({ reason }: { reason: string }) => { refusals.push(reason); } };
+      // The group that spans down into its own sublabels is refused, as every uneven read of a text-layer table is.
+      expect(await readVisionRegionTable(grouped, vmRunner(), undefined, off)).toBeNull();
+      expect(refusals).toEqual(["uneven-rows"]);
+      // Where short rows are closed with empty cells, the spans stay as read.
+      const padded = await readVisionRegionTable(grouped, vmRunner(), undefined, { ...off, padShortRows: true });
+      expect(padded?.padded).toBe(true);
+      expect(padded?.repaired).toBeUndefined();
+      expect(padded?.markup).toContain('<th rowspan="2" colspan="2">Units ordered</th>');
+      // A column span one too wide is not narrowed either.
+      const wide = '<table><thead><tr><th colspan="2">Fiscal year</th><th>Jackets</th><th>GPUs</th></tr></thead><tbody>' +
+        ["FY24", "FY25", "FY26"].map((year) => `<tr><td>${year}</td><td>40</td><td>9</td></tr>`).join("") + "</tbody></table>";
+      expect(await readVisionRegionTable(wide, vmRunner(), undefined, off)).toBeNull();
+      expect((await readVisionRegionTable(wide, vmRunner()))?.markup).toContain("<tr><th>Fiscal year</th><th>Jackets</th><th>GPUs</th></tr>");
+      // The header slips repaired before (a sub-header row read into the body) still are.
+      const slipped = '<table><thead><tr><th rowspan="2">GPU</th><th colspan="2">Units</th></tr></thead><tbody>' +
+        "<tr><th>FY25</th><th>FY26</th></tr><tr><td>H100</td><td>120</td><td>340</td></tr><tr><td>H200</td><td>60</td><td>410</td></tr></tbody></table>";
+      const before = await readVisionRegionTable(slipped, vmRunner());
+      const after = await readVisionRegionTable(slipped, vmRunner(), undefined, off);
+      expect(after).toEqual(before);
+      expect(after?.repaired).toBe(true);
     });
   });
 
@@ -577,6 +614,85 @@ describe("council round 3 (blocking): a shape-valid keep over table markup fails
     // Halves that fill the same rows may be one table whose rows relate across it: left as read.
     const even = page.replace(/<tr><td>Total.*<\/tr>(?=<\/tbody>)/, "");
     expect(render(even).match(/<table>/g)).toHaveLength(1);
+  });
+
+  it("a region read of side-by-side tables is compared with the page part by part", async () => {
+    // Four titled blocks of equal size, two beside two, read as one wide table.
+    const block = (title: string, rows: string[][]) => [[title, "Units", "Value"], ...rows];
+    const left = [...block("GPU orders", [["H100", "120", "3400"], ["H200", "60", "4100"]]), ...block("GPU returns", [["H100", "7", "210"], ["H200", "2", "95"]])];
+    const right = [...block("Jacket orders", [["Classic black", "12", "1440"], ["Cropped", "3", "390"]]), ...block("Jacket returns", [["Suede", "1", "85"], ["Fringed", "4", "520"]])];
+    // The right half starts one row lower, so the halves keep rows of their own.
+    const lines = [[...left[0]!, ...right[0]!], [...left[1]!, "", "", ""], ...left.slice(2).map((cells, i) => [...cells, ...right[i + 1]!]), ["", "", "", ...right.at(-1)!]];
+    const wide = `<table><thead><tr>${lines[0]!.map((cell) => `<th>${cell}</th>`).join("")}</tr></thead><tbody>` +
+      lines.slice(1).map((cells) => `<tr>${cells.map((cell) => `<td>${cell}</td>`).join("")}</tr>`).join("") + "</tbody></table>";
+    const stats = { pages: 0, tables: 0, spansDropped: 0, gfm: 0, textFallback: 0, escapedPages: 0, rawRegions: 0, rawReasons: {}, vmMs: 0, vmCalls: 0 } as VisionTableStats;
+    const page = renderVisionTablePages([wide], [guestModule.readVisionTables(wide)], stats)[0]!;
+    expect(page.match(/<table>/g)).toHaveLength(4);
+    expect(stats.tables).toBe(4);
+    // The whole wide read matches no one part well enough: on its own it would be appended as a fifth table.
+    expect(pageHoldsTable(page, wide)).toBe(false);
+    const region = await readVisionRegionTable(wide, vmRunner());
+    const parts = regionTableParts(region!.rows)!;
+    expect(parts.map((part) => part.rows[0]!.cells[0]!.t)).toEqual(["GPU orders", "GPU returns", "Jacket orders", "Jacket returns"]);
+    expect(parts.every((part) => pageHoldsTable(page, part.markup))).toBe(true);
+    expect(page.match(/<table>[\s\S]*?<\/table>/g)).toEqual(parts.map((part) => part.markup));
+    // A page holding only some of the parts does not hold the read.
+    const partial = page.split("\n\n").slice(0, 2).join("\n\n");
+    expect(parts.filter((part) => pageHoldsTable(partial, part.markup))).toHaveLength(2);
+    // One table has no parts: it is compared whole, as before.
+    const single = await readVisionRegionTable("<table><tr><th>GPU</th><th>Units</th></tr><tr><td>H100</td><td>4</td></tr></table>", vmRunner());
+    expect(regionTableParts(single!.rows)).toBeNull();
+    expect(regionTableParts(parts[0]!.rows)).toBeNull();
+  });
+
+  it("counts structure repairs by kind and logs the counts without cell text", async () => {
+    const symbols = '<table><thead><tr><th>Shipping manifest</th><th colspan="2">Declared</th></tr></thead><tbody>' +
+      "<tr><td>Leather jackets (bulk)</td><td>$</td><td>4,395</td></tr><tr><td>Total</td><td>$</td><td>9,191</td></tr></tbody></table>";
+    const spans = '<table><thead><tr><th colspan="2">Fiscal year</th><th>Jackets</th><th>GPUs</th></tr></thead><tbody>' +
+      ["FY24", "FY25", "FY26"].map((year) => `<tr><td>${year}</td><td>40</td><td>9</td></tr>`).join("") + "</tbody></table>";
+    const sideBySide = "<table><thead><tr><th>GPU orders</th><th>FY25</th><th>FY26</th><th>Jacket orders</th><th>FY25</th><th>FY26</th></tr></thead><tbody>" +
+      "<tr><td>H100</td><td>120</td><td>340</td><td>Classic black</td><td>12</td><td>14</td></tr>" +
+      "<tr><td>H200</td><td>60</td><td>410</td><td></td><td></td><td></td></tr><tr><td>Total</td><td>180</td><td>750</td><td></td><td></td><td></td></tr></tbody></table>";
+    const plain = "<table><tr><th>GPU</th><th>Units</th></tr><tr><td>H100</td><td>4</td></tr></table>";
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const { stats } = await sanitizeVisionPageTables([`${symbols}\n\n${symbols}`, `${spans}\n\n${sideBySide}`, plain], vmRunner(), { vmOnly: true, documentId: "doc-1" });
+      expect(stats.structureRepairs).toBe(4);
+      expect(stats.structureRepairKinds).toEqual({ "symbol-column": 2, "header-span": 1, "side-by-side": 1 });
+      // Five tables were read; the side-by-side one is rendered, and counted, as its two parts.
+      expect(stats.tables).toBe(6);
+      expect(formatStructureRepairs(stats)).toBe("structureRepairs=4 header-span=1 symbol-column=2 side-by-side=1");
+      expect(log.mock.calls.map((call) => call.join(" "))).toEqual(["[vision-tables] document=doc-1 structureRepairs=4 header-span=1 symbol-column=2 side-by-side=1"]);
+      log.mockClear();
+      const untouched = await sanitizeVisionPageTables([plain], vmRunner(), { vmOnly: true, documentId: "doc-2" });
+      expect(untouched.stats.structureRepairs).toBeUndefined();
+      expect(untouched.stats.structureRepairKinds).toBeUndefined();
+      expect(formatStructureRepairs(untouched.stats)).toBe("structureRepairs=0 header-span=0 symbol-column=0 side-by-side=0");
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it("trims a raw region and neutralizes markers in linear time", () => {
+    // A long run of blanks inside a line, and of newlines inside the text, is rescanned by no pattern.
+    const inner = `a${" ".repeat(60_000)}b${"\n".repeat(60_000)}c \t`;
+    const page = `<table>  \n \t${inner}\r\n\t d </table>\n\n`;
+    const stats = { pages: 0, tables: 0, spansDropped: 0, gfm: 0, textFallback: 0, escapedPages: 0, rawRegions: 0, rawReasons: {}, vmMs: 0, vmCalls: 0 } as VisionTableStats;
+    let started = performance.now();
+    const [out] = renderVisionTablePages([page], [[{ k: "raw", from: 0, to: page.length, reason: "nesting" }]], stats);
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(stats.rawRegions).toBe(1);
+    // Line-edge blanks and the region's own edge newlines go; everything inside a line stays.
+    expect(out).toBe(`&lt;table&gt;\na${" ".repeat(60_000)}b${"\n".repeat(60_000)}c\r\nd &lt;\\/table&gt;`);
+    started = performance.now();
+    const blanks = `<!--${" ".repeat(60_000)}x docslurp:visual`;
+    expect(neutralizeReservedMarkers(blanks)).toBe(blanks);
+    expect(performance.now() - started).toBeLessThan(1500);
+    for (const marker of ["<!-- docslurp:visual -->", "<!--/docslurp:visual-->", "<!-- \t/ \tDocSlurp:visual -->", "<!--docslurp:x"]) {
+      expect(neutralizeReservedMarkers(marker)).toBe(marker.replace("<!--", "<!\u200b--"));
+    }
+    expect(neutralizeReservedMarkers("<!-- // docslurp:x -->")).toBe("<!-- // docslurp:x -->");
   });
 
   it("model cell text never becomes raw HTML on the GFM, raw-region or text paths", () => {
