@@ -904,11 +904,15 @@ def reading_regions(entries, rtl=False, height=None, depth=0, paired_stay_rows=F
         return [entries]
     inside = [entry for column in columns for entry in column]
     rows = _split_at_gaps(inside, ROW_GAP * height)
-    if _is_grid(columns, rows, height):
+    grid = _is_grid(columns, rows, height)
+    # More boxes cross the gutters than one gutter may be crossed by: the columns do not run the length of the region (a
+    # page of panels, each with its own columns). Where the columns pause together, each part is searched on its own.
+    panels = not grid and len(rows) > 1 and len(spanning) > crossing
+    if grid or panels:
         # Rows that break across every column at once are a table's rows: keep them, look for columns only inside a row.
         assigned = _assign_to_rows(entries, rows)
         parts = [reading_regions(row, rtl, height, depth + 1) for row in assigned]
-        split = [_row_cells(row, columns, rtl) for row in assigned]
+        split = [] if panels else [_row_cells(row, columns, rtl) for row in assigned]
         if any(found and not _lines_pair(found[1], height) for found in split):
             # Some row's cells wrap on their own, so the cells hold running text: every row of several lines reads cell
             # by cell. While every row's lines pair up across the columns, the lines may be the rows: they stay as read.

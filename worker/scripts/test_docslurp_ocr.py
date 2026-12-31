@@ -1192,6 +1192,26 @@ class ColumnOrderTest(unittest.TestCase):
                 first, second = (right, left) if rtl else (left, right)
                 self.assertEqual(body, [item['text'] for item in first] + [item['text'] for item in second])
 
+    def test_panels_with_their_own_columns_read_one_panel_at_a_time(self):
+        # A page of four stories, one under another, that pause together. The first runs over four columns; each of the
+        # others sets one column two columns wide, over a different gutter: too many lines cross the first story's
+        # gutters for its columns to run the length of the page. Alternate columns sit on their own baselines, so no
+        # row of cells lines up as a table's would.
+        def story(name, top, lines, widths):
+            items = []
+            for index, (x0, x1) in enumerate(widths):
+                items += [_line(f'{name}{index} line {line}', x0, x1, top + 12 * (index % 2) + 20 * line) for line in range(lines)]
+            return items
+        four = [(50, 190), (210, 350), (370, 510), (530, 670)]
+        first = story('shipping', 100, 12, four)
+        second = story('jackets', 368, 6, [(50, 350)] + four[2:])
+        third = story('exports', 516, 6, [four[0], (210, 510), four[3]])
+        fourth = story('imports', 664, 6, four[:2] + [(370, 670)])
+        parts = self.read(first + second + third + fourth).split('\n\n')
+        names = (('shipping', 4), ('jackets', 3), ('exports', 3), ('imports', 3))
+        self.assertEqual([part.split('\n')[0] for part in parts], [f'{name}{index} line 0' for name, count in names for index in range(count)])
+        self.assertEqual(sum(len(part.split('\n')) for part in parts), len(first + second + third + fourth))
+
     def test_a_crossing_box_cuts_only_the_columns_it_reaches(self):
         # A worksheet with its title across the first two of three columns: the third column has no part in it and reads
         # in full after them, instead of being cut where the worksheet ends.
