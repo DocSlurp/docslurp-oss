@@ -194,7 +194,8 @@ describe.skipIf(!realUrl)("run checkpoint lock order under real concurrency", ()
           state.usageLedger.enqueue(localCompute(0.25, { shardIndex, round, documentId }));
           state.usageLedger.enqueue(unitCharge(0.5, { shardIndex, round, documentId, pageNumber: round + 1 }));
           expectedCents += 0.5;
-          state.artifactLedger.record(`${documentId}:round-${round}`, `s3://x/${documentId}/${round}`);
+          // Under the run's own root (`<user>/<run>`), as the stages write: the run-artifact trigger refuses any other key.
+          state.artifactLedger.record(`${documentId}:round-${round}`, `s3://x/lock-u1/${runId}/${documentId}/${round}`);
           await store.updateProgress(state);
         }
       }));
