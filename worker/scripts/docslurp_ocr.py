@@ -644,10 +644,43 @@ def _columns(entries, height, crossing):
     columns = [column for column in columns if column]
     if len(columns) < 2:
         return None
+    prose = []
     for column in columns:
         widths = [entry['box'][2] - entry['box'][0] for entry in column]
-        if (len(column) < COLUMN_MIN_BOXES or _median(widths) < COLUMN_MIN_ASPECT * height
-                or sum(width < COLUMN_SHORT_WIDTH * height for width in widths) > COLUMN_MAX_SHORT * len(widths)):
+        if len(column) < COLUMN_MIN_BOXES:
+            return None
+        prose.append(_median(widths) >= COLUMN_MIN_ASPECT * height
+                     and sum(width < COLUMN_SHORT_WIDTH * height for width in widths) <= COLUMN_MAX_SHORT * len(widths))
+    if not all(prose):
+        # A form beside a paragraph has short fields, but the paragraph must
+        # still read uninterrupted. Require a single clear division and many
+        # independent prose lines with no corresponding field on that row.
+        if spanning:
+            return None
+        if len(columns) == 2 and sum(prose) == 1:
+            paragraph = columns[prose.index(True)]
+            fields_to_check = columns[prose.index(False)]
+        elif len(columns) == 3 and not prose[1] and prose[0] and prose[2]:
+            # A label column and sparse amounts belong together. Only detach
+            # the much wider, denser paragraph on the opposite side.
+            left, middle, right = columns
+            paragraph, labels = sorted((left, right), key=len, reverse=True)
+            if len(paragraph) < 1.5 * len(labels) or len(middle) > (len(paragraph) + 1) // 2:
+                return None
+            fields = labels + middle
+            columns = [paragraph, fields] if paragraph is left else [fields, paragraph]
+            fields_to_check = middle
+        else:
+            return None
+        if len(paragraph) < 12 or _median([e['box'][2] - e['box'][0] for e in paragraph]) < 12 * height:
+            return None
+        centres = sorted(_centre_y(e) for e in fields_to_check)
+        separate = 0
+        for entry in paragraph:
+            y = _centre_y(entry)
+            i = bisect.bisect_left(centres, y - height * 0.5)
+            separate += i == len(centres) or centres[i] > y + height * 0.5
+        if separate < len(paragraph) / 2:
             return None
     return columns, spanning
 

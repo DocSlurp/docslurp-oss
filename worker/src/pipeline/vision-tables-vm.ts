@@ -567,6 +567,34 @@ export function regionTableShape(rows: VisionTableRow[]): string {
   return `w${width} ${described.join(" ")}${rows.length > SHAPE_MAX_ROWS ? ` +${rows.length - SHAPE_MAX_ROWS}` : ""}`;
 }
 
+/**
+ * A grouped heading sometimes spans down into its own subheadings. Do not
+ * widen every body row to accommodate it. Only shorten the single offending
+ * span when both explicit header widths and every body row agree, including
+ * the case where a previous renderer already added trailing blank cells.
+ */
+function alignGroupedHeader(rows: VisionTableRow[]): VisionTableRow[] {
+  const [top, labels, ...body] = rows;
+  if (!top?.head || !labels?.head || body.length < 3 || body.some(row => row.head)) return rows;
+  const width = labels.cells.length;
+  if (width < 4 || width > MAX_COLUMNS || !labels.cells.every(c => c.h && c.rs === 1 && c.cs === 1 && !isBlankCell(c))) return rows;
+  const groups = top.cells.filter(c => c.rs !== 1);
+  const group = groups[0];
+  if (groups.length !== 1 || !group || group.rs !== 2 || group.cs < 2 || group.cs >= width) return rows;
+  const padded = top.cells.slice(-group.cs).every(isBlankCell);
+  const headings = padded ? top.cells.slice(0, -group.cs) : top.cells;
+  if (headings.length < 2 || headings.some(c => !c.h || isBlankCell(c)) ||
+      headings.reduce((n, c) => n + c.cs, 0) !== width) return rows;
+  if (padded && top.cells.slice(-group.cs).some(c => c.rs !== 1 || c.cs !== 1)) return rows;
+  if (!body.every(({ cells }) => cells.length === width + (padded ? group.cs : 0) &&
+      cells.every(c => c.cs === 1 && c.rs === 1) && cells.slice(width).every(isBlankCell) &&
+      !isBlankCell(cells[width - 1]!))) return rows;
+  return [
+    { ...top, cells: headings.map(c => c === group ? { ...c, rs: 1 } : c) }, labels,
+    ...body.map(row => ({ ...row, cells: row.cells.slice(0, width) })),
+  ];
+}
+
 function renderTable(rows: VisionTableRow[], stats: VisionTableStats): string {
   if (rows.some((row) => row.cells.length === 0)) {
     const exact = renderExactTable(rows);
@@ -644,7 +672,7 @@ function renderPage(text: string, result: VisionTablePageResult, stats: VisionTa
         rows = covered.rows;
         if (covered.filled) stats.coveredCellsFilled = (stats.coveredCellsFilled ?? 0) + covered.filled;
       }
-      const table = renderTable(rows, stats);
+      const table = renderTable(alignGroupedHeader(rows), stats);
       const extra = segment.extra.map(inertText).filter(Boolean).join("\n\n");
       block = [table, extra].filter(Boolean).join("\n\n");
     }

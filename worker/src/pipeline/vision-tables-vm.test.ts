@@ -468,6 +468,21 @@ describe("council round 3 (blocking): a shape-valid keep over table markup fails
     expect(renderVisionTablePages([code], [[{ k: "keep", from: 0, to: code.length }]], stats)[0]).not.toMatch(/<t[dr]/);
     expect(stats.escapedPages).toBe(1);
   });
+  it.each([false, true])("aligns a group above a complete set of subheadings (padded=%s)", padded => {
+    const blanks = padded ? "<th></th><th></th>" : "";
+    const row = "<tr><td>1</td><td>9</td><td>10</td><td>20</td>" + (padded ? "<td></td><td></td>" : "") + "</tr>";
+    const page = '<table><thead><tr><th rowspan="2" colspan="2">Units</th><th colspan="2">Cost</th>' + blanks +
+      "</tr><tr><th>Min</th><th>Max</th><th>GPU</th><th>Board</th></tr></thead><tbody>" + row.repeat(3) + "</tbody></table>";
+    const render = (html: string) => renderVisionTablePages([html], [guestModule.readVisionTables(html)])[0]!;
+    const fixed = render(page);
+    expect(fixed).not.toContain("rowspan");
+    expect(fixed).not.toContain("<td></td>");
+    expect(fixed.match(/<td>20<\/td>/g)).toHaveLength(3);
+    expect(render(fixed)).toBe(fixed);
+    expect(render(page.replace("<th>Max</th>", ""))).toContain("rowspan");
+    if (padded) expect(render(page.replace("<td></td>", "<td>99</td>"))).toContain("<td>99</td>");
+  });
+
   it("model cell text never becomes raw HTML on the GFM, raw-region or text paths", () => {
     const wide = `<table><tr>${Array.from({ length: 101 }, (_, i) => `<td>c${i}&lt;img src=x onerror=1&gt;</td>`).join("")}</tr></table>`;
     const [out] = renderVisionTablePages([wide], [guestModule.readVisionTables(wide)]);

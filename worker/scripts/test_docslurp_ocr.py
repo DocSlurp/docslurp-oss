@@ -375,7 +375,7 @@ class HappyPathTest(OcrCliCase):
         exif[274] = 6  # rotated, so the render must apply the same normalisation
         path = self.save(image, 'render.jpg', exif=exif, quality=95)
         frames = {}
-        for mode, extra in (('read', ['--escalate-below', '1']), ('render', ['--escalate-below', '1', '--render-only'])):
+        for mode, extra in (('read', ['--escalate-recognisers', 'multi']), ('render', ['--escalate-below', '1', '--render-only'])):
             images = self.path(mode)
             os.mkdir(images)
             proc, result, _ = self.run_cli(path, '--image-dir', images, '--table-rulings', '--rendition-max-edge', '512', *extra)
@@ -1139,6 +1139,29 @@ class ColumnOrderTest(unittest.TestCase):
         for index in range(10):
             rows += [_line(f'Item {index}', 50, 110, 100 + 20 * index), _line(f'{index}.00', 500, 560, 100 + 20 * index)]
         self.assertEqual(self.read(rows).split('\n'), [f'Item {i} {i}.00' for i in range(10)])
+
+    def test_form_beside_independent_prose_keeps_its_own_lines(self):
+        fields = self.column('field', 50, 90, 6, step=40)
+        prose = self.column('prose', 140, 480, 14)
+        for rtl in (False, True):
+            text = self.read(fields + prose, rtl)
+            self.assertEqual(text.count('field line'), 6)
+            self.assertEqual(text.count('prose line'), 14)
+            self.assertEqual(text.index('field line 5') < text.index('prose line 0'), not rtl)
+            if rtl:
+                self.assertLess(text.index('prose line 13'), text.index('field line 0'))
+
+    def test_form_amounts_stay_with_labels_beside_a_dense_paragraph(self):
+        items = (self.column('label', 50, 200, 10, step=40)
+                 + self.column('amount', 250, 280, 8, step=40)
+                 + self.column('paragraph', 350, 610, 20))
+        text = self.read(items)
+        self.assertIn('label line 0 amount line 0', text)
+        self.assertLess(text.index('label line 9'), text.index('paragraph line 0'))
+
+    def test_aligned_short_keys_and_long_descriptions_stay_rows(self):
+        text = self.read(self.column('key', 50, 90, 14) + self.column('description', 140, 480, 14))
+        self.assertLess(text.index('description line 0'), text.index('key line 1'))
 
     def test_rows_that_break_across_every_column_stay_rows(self):
         # Two wide cells per row, rows separated by gaps across both: a table of prose cells, read row by row.

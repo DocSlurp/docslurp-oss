@@ -797,6 +797,12 @@ describe("raster math on the OCR rung", () => {
     expect(surface(["text-math"], "queued", native + " $x^2$").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     expect(surface(["text-math", "actualtext-tex"], "queued", native + " $x^2$").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     expect(surface(["text-math", "actualtext-tex"], "queued", native).pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);
+    const unmarked = native + " ∑ a = b, ∫ f = g, √x = y";
+    expect(surface([], "queued", unmarked).pages[0]?.signals).toContain(OCR_EQUATION_SIGNAL);
+    expect(surface([], true, unmarked).pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    for (const keep of [unmarked + " $x^2$", unmarked + "<table>", native + " a = b, x = y, z = 1"]) {
+      expect(surface([], "queued", keep).pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
+    }
     expect(surface([], "queued").pages[0]?.signals).not.toContain(OCR_EQUATION_SIGNAL);
     const routing = surface(["text-math"], true, dense);
     expect(routing.pages[0]?.signals).toContain(RASTER_MATH_SIGNAL);

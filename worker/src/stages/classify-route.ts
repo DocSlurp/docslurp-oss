@@ -694,6 +694,17 @@ function buildEvidencePages(
           }
         }
       }
+      // An image scan may have no font facts. Use only a dense combination
+      // of equation structure and math operators from its first transcript.
+      // Keep the queued reader's ordinary admission and corroboration gates.
+      if (args.ocrRasterMath === "queued" && aligned && text.length <= RASTER_MATH_MAX_CHARS &&
+          (fullPageScan || facts?.math === "none") && !scanSignals.includes(OCR_EQUATION_SIGNAL) &&
+          !scanSignals.includes(RASTER_MATH_SIGNAL) && !layout?.mixedRasterRegion &&
+          !facts?.rasterTableCandidate && (!facts || facts.table === "none") &&
+          !/<table\b|\|/i.test(text) && countMatches(text, /[∑∫√∂∇∏∞∈∉⊆∩∪]/g) >= 3 &&
+          flattenedMath(text)) {
+        scanSignals.push(OCR_EQUATION_SIGNAL);
+      }
       // Leave recognizable math and forms to their existing model paths. This signal is evidence only.
       if (fullPageScan && (entry.route === "straightforward-text" || entry.route === "handwriting-or-degraded") &&
           !entry.specializedContent?.length && !layout?.encodings?.mathFlags.length && !layout?.mixedRasterRegion) {
@@ -801,6 +812,7 @@ function buildEvidencePages(
       [ENCODING_UNCAPPED]: {
         page: { ...declined, signals: [...declined.signals, ENCODING_READ_CAPPED_SIGNAL] },
         flattened: withEncoding.signals.includes(FLATTENED_MATH_SIGNAL),
+        damaged: withEncoding.signals.includes(DAMAGED_PROSE),
         noNativeText: (words ?? 0) === 0,
         unreadable: encodings?.unreadableMathGlyphs ?? 0,
       },
@@ -855,12 +867,13 @@ const ENCODING_UNCAPPED = Symbol("encoding-read-uncapped");
  * the capped pages are logged.
  */
 function capEncodingReadPages(pages: AdaptivePageRoutingEntry[], pageCount: number): AdaptivePageRoutingEntry[] {
-  type Uncapped = { page: AdaptivePageRoutingEntry; flattened: boolean; noNativeText: boolean; unreadable: number };
+  type Uncapped = { page: AdaptivePageRoutingEntry; damaged: boolean; flattened: boolean; noNativeText: boolean; unreadable: number };
   type Capped = AdaptivePageRoutingEntry & { [ENCODING_UNCAPPED]?: Uncapped };
   const reads = (pages as Capped[])
     .map((page, index) => ({ index, uncapped: page[ENCODING_UNCAPPED] }))
     .filter((entry): entry is { index: number; uncapped: Uncapped } => entry.uncapped !== undefined)
     .sort((a, b) =>
+      Number(a.uncapped.damaged) - Number(b.uncapped.damaged) ||
       Number(a.uncapped.flattened) - Number(b.uncapped.flattened) ||
       Number(b.uncapped.noNativeText) - Number(a.uncapped.noNativeText) ||
       b.uncapped.unreadable - a.uncapped.unreadable || a.index - b.index);
@@ -922,6 +935,22 @@ export const ENCODING_TABLE_READ_SIGNAL = "ocr-authorized:encoding-table-outline
 function encodingTableSignal(encodings: PageEncodingRoute): string {
   const flags = encodings.tableFlags.filter((flag) => TEXT_LAYER_TABLE_FLAGS.includes(flag) || VISION_TABLE_FLAGS.includes(flag));
   return `encoding-table:${flags.join("+")}`;
+}
+
+// Broken font maps can turn ligatures into a digit ("con9rm") and
+// split suffixes ("opera ng"). Neither part numbers nor whitespace alone
+// justify an extra read. Keep the existing encoding budget and crop gates.
+const DAMAGED_PROSE = "ocr-authorized:encoding-damaged-prose";
+function damagedProse(text: string): boolean {
+  if (text.length < 400 || text.length > PAGE_SCAN_MAX_CHARS || /<table\b|```|\|/i.test(text)) return false;
+  const substitutions = new Set<string>();
+  const splits = new Set<string>();
+  for (const match of text.matchAll(/\b[a-z]*\d[a-z]{2,}\b/g)) substitutions.add(match[0]);
+  if (substitutions.size < 3) return false;
+  for (const match of text.matchAll(/\b[a-z]{2,}[ \t]+(?:ng|ons|onal|onally|vity|ve)\b/g)) {
+    splits.add(match[0]);
+  }
+  return splits.size >= 3;
 }
 
 /**
@@ -1042,6 +1071,9 @@ export function encodingReadDecision(decision: AdaptiveOcrDecision, encodings: P
   }
   if (hasFlattenedMath(encodings, nativeText)) {
     return { authorized: true, confidence: Math.max(decision.confidence, 0.75), signals: [...decision.signals, ENCODING_MATH_READ_SIGNAL, FLATTENED_MATH_SIGNAL] };
+  }
+  if (encodings.math === "none" && encodings.table === "none" && !encodings.rasterTableCandidate && damagedProse(nativeText)) {
+    return { authorized: true, confidence: Math.max(decision.confidence, 0.75), signals: [...decision.signals, DAMAGED_PROSE] };
   }
   return decision;
 }
