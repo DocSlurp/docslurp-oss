@@ -2,7 +2,7 @@
 
 Version 1.0 (2026-10-15)
 
-Thank you for contributing to DocSlurp. This agreement keeps the project's licensing clear: it lets 17th Street Labs, LLC, doing business as "DocSlurp, by 17th Street Labs" ("**DocSlurp**", "**we**", "**us**") distribute your contribution under the licenses used across this repository (the Business Source License 1.1, converting to Apache-2.0, for the server, worker and CLI; MIT for the SDKs, shared contracts and client integrations) and under other terms we may adopt later, including commercial terms. **You keep ownership of your contribution.** You grant us the rights below.
+Thank you for contributing to DocSlurp. This agreement keeps the project's licensing clear: it lets 17th Street Labs, LLC, doing business as "DocSlurp, by 17th Street Labs" ("**DocSlurp**", "**we**", "**us**") distribute your contribution under the licenses used across this repository (currently the MIT License for DocSlurp code, as described in LICENSE) and under other terms we may adopt later, including commercial terms. **You keep ownership of your contribution.** You grant us the rights below.
 
 There are two parts. Sign **Part A** if you contribute as an individual. If you contribute on behalf of an employer or other legal entity, that entity signs **Part B** (and Part A is still needed from each individual who contributes, unless the entity's signature covers them as a Designated Employee).
 
