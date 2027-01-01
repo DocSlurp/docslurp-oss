@@ -96,7 +96,8 @@ it.skipIf(!enabled)("seeding never deadlocks with a project deletion: the deleti
       .then(() => "seeded", (error: { code?: string; name?: string }) => error.code ?? error.name);
     await sleep(150);
     const deletion = pg.begin(async (tx) => {
-      await tx`set local lock_timeout = '30s'`;
+      // A guard against hanging, not a speed check: seeding 2,000 documents takes up to 40 s on a busy CI runner.
+      await tx`set local lock_timeout = '150s'`;
       await tx`delete from projects where id = ${ids.project}`;
     }).then(() => "deleted", (error: { code?: string }) => error.code);
     const outcomes = [await seeding, await deletion];
@@ -106,7 +107,7 @@ it.skipIf(!enabled)("seeding never deadlocks with a project deletion: the deleti
     await store.close();
     await pg.end();
   }
-}, 120_000);
+}, 180_000);
 
 it.skipIf(!enabled)("the init transition (project before run) never deadlocks with a project deletion; the old order did", async () => {
   const pg = postgres(url, { max: 5, onnotice: () => {} });
