@@ -129,6 +129,7 @@ import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
 import type { OcrPageRulings } from "../lib/table-region.js";
 import { readAutoPdfScanBatch } from "../ocr/auto-pdf-scan.js";
+import { settleShortReads, splitShortReads } from "../ocr/short-reads.js";
 import { extractEscalatedPages, inheritExtractEscalatedPages, ladderKeepsImageUnread, recordExtractEscalatedPages } from "../routing/auto-ladder.js";
 import { errorCauseCode, findOcrInfrastructureError, noteOcrOutageDegraded, ocrInfrastructureExhausted } from "../ocr/infrastructure-error.js";
 import { OCR_FAILED_PAGES_KEY, OcrInfrastructureError, OcrRefusedError, ocrFailedPages, recordOcrFailedPages, resolveOcrMode } from "../ocr/mode.js";
@@ -1724,7 +1725,9 @@ export class ExtractMarkdownStage implements Stage {
       const reader = mode === "vm"
         ? await readAutoPdfScanBatch({ state, document, pages: selected, rasters: this.rasters, storage: this.storage, runner: this.runner, ...(args.pageFacts ? { pageFacts: args.pageFacts } : {}), signal })
         : { pages: [], inkPages: new Set<number>() };
-      reader.pages.forEach(keep);
+      // A short read is a cover page or a page the reader dropped: the OCR engine reads it too, and the fuller read stands.
+      const { full, short } = splitShortReads(reader.pages.filter((page) => hasWords(page.text)));
+      full.forEach(keep);
       const batch = selected.filter((page) => !reads.has(page));
       if (!batch.length) {
         consecutiveFailedBatches = 0;
@@ -1741,23 +1744,30 @@ export class ExtractMarkdownStage implements Stage {
       } catch (error) {
         rethrowIfTeardown(error);
         if (signal?.aborted) throw error;
+        // The check of a short read is optional: with the engine down, the reader's text stands.
+        short.forEach(keep);
+        const unread = batch.filter((page) => !short.has(page));
+        if (!unread.length) {
+          console.warn(`[ocr] short-read-check-skipped document=${document.id} pages=${batch.join(",")} reason=${formatLogError(error)}`);
+          return;
+        }
         // The boundary could not run (VM creation, capacity, a deadline): the activity fails retryably and Temporal backs
         // off, rather than failing pages that were never tried. Pages already read are charged once per page per run.
         // On the stage's last attempt no retry is coming: these pages fail like refused ones, so the document keeps its
         // text pages and the run's other documents finish, instead of the whole stage failing with them.
         const exhausted = ocrInfrastructureExhausted(error);
         if (error instanceof OcrInfrastructureError && !exhausted) {
-          console.error(`[ocr] scanned-pages-infrastructure document=${document.id} pages=${batch.join(",")} cause=${errorCauseCode(error)} reason=${formatLogError(error)}`);
+          console.error(`[ocr] scanned-pages-infrastructure document=${document.id} pages=${unread.join(",")} cause=${errorCauseCode(error)} reason=${formatLogError(error)}`);
           throw error;
         }
         // A deterministic refusal (validation, model pin, hostile input, OCR refused by configuration): those pages fail,
         // loudly, without another read of the same bytes; the document's text pages stand. Nothing else reads them.
-        failed.push(...batch);
+        failed.push(...unread);
         outage ??= exhausted;
         if (exhausted) noteOcrOutageDegraded(document.id);
         consecutiveFailedBatches += 1;
-        console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${formatLogError(error)}`);
-        pushPerfMetric({ metric: "ocr-pages-failed", value: batch.length, unit: "count", tags: exhausted ? ["ocr", "infrastructure-exhausted"] : ["ocr"], metadata: { documentId: document.id } });
+        console.error(`[ocr] scanned-pages-failed document=${document.id} pages=${unread.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${formatLogError(error)}`);
+        pushPerfMetric({ metric: "ocr-pages-failed", value: unread.length, unit: "count", tags: exhausted ? ["ocr", "infrastructure-exhausted"] : ["ocr"], metadata: { documentId: document.id } });
         if (consecutiveFailedBatches >= OCR_MAX_CONSECUTIVE_FAILED_BATCHES && !stopped) {
           // The same refusal is coming back batch after batch (a refused document, a broken pin): stop spending VMs on it.
           // Counted in completion order; batches already in flight finish, the ones not yet sent fail unread.
@@ -1771,11 +1781,12 @@ export class ExtractMarkdownStage implements Stage {
       }
       consecutiveFailedBatches = 0;
       // Pages the boundary did not reach (past its frame cap) fail; none is left neither read nor failed.
-      if (result.unreadPages.length) {
-        failed.push(...result.unreadPages);
-        console.error(`[ocr] scanned-pages-unreached document=${document.id} pages=${result.unreadPages.join(",")}`);
+      const unreached = result.unreadPages.filter((page) => !short.has(page));
+      if (unreached.length) {
+        failed.push(...unreached);
+        console.error(`[ocr] scanned-pages-unreached document=${document.id} pages=${unreached.join(",")}`);
       }
-      result.pages.forEach(keep);
+      settleShortReads(short, result.pages.filter((page) => hasWords(page.text)), `[ocr] scanned-pages document=${document.id}`).forEach(keep);
       // A confirmed nonblank scan with no usable output from any reader is a failed read.
       for (const page of reader.inkPages) if (!reads.has(page) && !result.unreadPages.includes(page)) failed.push(page);
     };
