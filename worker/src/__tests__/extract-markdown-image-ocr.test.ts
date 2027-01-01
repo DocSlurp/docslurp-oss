@@ -1344,6 +1344,9 @@ describe("Smartest additive captions preserve a separate transcript", () => {
   });
 });
 
+// A full page of words: a shorter read is checked against the OCR engine (ocr/short-reads.ts).
+const READER_WORDS = Array.from({ length: 45 }, (_, i) => `jacket${i}`).join(" ");
+
 describe("Auto PDF scan page reader", () => {
   beforeEach(() => {
     vi.stubEnv("NODE_ENV", "production");
@@ -1360,7 +1363,7 @@ describe("Auto PDF scan page reader", () => {
   /** A reader with warm start (production's GPU reader shape): `start` makes it ready at once. */
   function warmReader(minPages: number) {
     const read = vi.fn<PageImageReaderProvider["read"]>(async (job) => ({
-      results: job.pages.map((page) => ({ key: page.key, status: "read" as const, markdown: "Reader words" })), usage: [],
+      results: job.pages.map((page) => ({ key: page.key, status: "read" as const, markdown: READER_WORDS })), usage: [],
     }));
     const ready = new Set<string>();
     const start = vi.fn((scope: { orgId: string; runId: string }) => {
@@ -1411,7 +1414,7 @@ describe("Auto PDF scan page reader", () => {
         expect(start).toHaveBeenCalledWith({ orgId, runId: "run-1" });
         expect(read).toHaveBeenCalledTimes(1);
         expect(h.jobs).toHaveLength(0);
-        expect(h.text()).toContain("Native layer\fReader words\fReader words");
+        expect(h.text()).toContain(`Native layer\f${READER_WORDS}\f${READER_WORDS}`);
         expect(log).toHaveBeenCalledWith(expect.stringMatching(/route=auto-scan document=doc-1 state=ready .*minPages=1 .*readerPages=2 /));
       } else {
         // Another organization never reaches the reader, whatever the threshold: VM OCR reads its scans.
@@ -1458,7 +1461,8 @@ describe("Auto PDF scan page reader", () => {
 
   it.each([
     { tables: undefined, ocrPages: [2, 3] },
-    { tables: "reader", ocrPages: [3] },
+    // The reader's table stands, and at under 40 words it is checked against the OCR engine first.
+    { tables: "reader", ocrPages: [2, 3] },
   ])("sets aside figure-only reads and, unless tables=reader, table reads for VM OCR (tables=$tables)", async ({ tables, ocrPages }) => {
     if (tables) vi.stubEnv("DOCSLURP_AUTO_SCAN_PAGE_READER_TABLES", tables);
     const log = vi.spyOn(console, "log");
@@ -1466,7 +1470,7 @@ describe("Auto PDF scan page reader", () => {
       frames: (job) => job.pages!.map((frame) => ({ frame, text: `OCR words ${frame}` })) });
     Object.assign(h.state.documents[0]!, { parseSourceDecision: "original", sourceSha256: createHash("sha256").update("bytes").digest("hex") });
     spendStore(h, Infinity, new MemoryOcrEscalationLog());
-    const markdown = ["| Item | Cost |\n| --- | --- |\n| Jacket | 12 |", "<figure>\nA receipt reading TOTAL 12\n</figure>", "Reader words"];
+    const markdown = ["| Item | Cost |\n| --- | --- |\n| Jacket | 12 |", "<figure>\nA receipt reading TOTAL 12\n</figure>", READER_WORDS];
     registerExtractorPlugin({ apiVersion: EXTRACTOR_PLUGIN_API_VERSION, name: "test-reader", pageImageReader: {
       id: "test-reader", model: "test-reader", hostCountry: "US", operatorCountry: "US", maxPagesPerJob: 8,
       maxImageBytes: 1 << 20, maxMarkdownBytes: 4096, assertConfigured() {}, estimateJobCostCents: () => 0.5,
@@ -1476,7 +1480,7 @@ describe("Auto PDF scan page reader", () => {
       await h.stage.run(h.state);
       expect(h.jobs[0]?.pages).toEqual(ocrPages);
       const text = h.text().join("\n");
-      expect(text).toContain("Reader words");
+      expect(text).toContain(READER_WORDS);
       if (tables) expect(text).toContain("| Jacket | 12 |");
       else expect(text).not.toContain("| Jacket | 12 |");
       expect(log).toHaveBeenCalledWith(expect.stringMatching(
@@ -1501,7 +1505,7 @@ describe("Auto PDF scan page reader", () => {
       async read(job) {
         expect(job.pages).toHaveLength(2);
         return { results: [
-          { key: job.pages[0]!.key, status: "read", markdown: "Reader words" },
+          { key: job.pages[0]!.key, status: "read", markdown: READER_WORDS },
           { key: job.pages[1]!.key, status: "failed", reason: "timeout" },
         ], usage: [] };
       },
@@ -1534,7 +1538,7 @@ describe("Auto PDF scan page reader", () => {
       async read(job) {
         read(job);
         expect(h.jobs).toHaveLength(0);
-        return { results: job.pages.map((page, i) => ({ key: page.key, status: "read", markdown: i === 0 ? "Reader words" : "..." })), usage: [] };
+        return { results: job.pages.map((page, i) => ({ key: page.key, status: "read", markdown: i === 0 ? READER_WORDS : "..." })), usage: [] };
       },
     } });
     try {
@@ -1544,7 +1548,7 @@ describe("Auto PDF scan page reader", () => {
         expect(h.renderScans).toHaveBeenCalledWith(expect.objectContaining({ pageNumbers: [2, 3] }));
         expect(read).toHaveBeenCalledWith(expect.objectContaining({ scope: { orgId: "org-1", runId: "run-1" } }));
         expect(h.jobs[0]?.pages).toEqual([3]);
-        expect(h.text()).toContain("Native layer\fReader words\f");
+        expect(h.text()).toContain(`Native layer\f${READER_WORDS}\f`);
         expect(h.checkpoint()?.stats).toMatchObject({ ocrFailedPages: 1 });
       } else {
         expect(read).not.toHaveBeenCalled();

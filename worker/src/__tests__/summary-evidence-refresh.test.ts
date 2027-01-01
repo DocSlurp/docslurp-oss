@@ -161,7 +161,7 @@ describe("summary evidence follows the current markdown", () => {
     { name: "a short image description", vision: "A jacket on a hanger", prompt: "<OCR>", kept: true, caption: "figure" },
   ])("weighs a whole-page read against the page's readable text: $name", async ({ vision, prompt, kept, scanned, caption }) => {
     const ctx = setup();
-    const full = "The MVIDIA manifest lists graphics cards, leather jackets, crate numbers and harbour inspections for the week. ".repeat(10).trim();
+    const full = "The MVIDIA manifest lists graphics cards, leather jackets, crate numbers, customs seals, pallet weights and harbour inspections for the week. ".repeat(10).trim();
     seedExtraction(ctx, `${scanned ? "" : full}\fNative page`);
     if (scanned) await seedScanFallback(ctx, `${full}\fOlder reading of page two`);
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});

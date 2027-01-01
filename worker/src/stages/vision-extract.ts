@@ -29,8 +29,8 @@ import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionRunMayReadPages, visionSkipsTextNativeSource } from "../lib/vision-reads-pages.js";
-import { dropsMostOfPage, isShortRead, transcriptionDropsPage } from "../lib/near-empty-read.js";
-import { settleShortReads } from "../ocr/short-reads.js";
+import { dropsMostOfPage, transcriptionDropsPage } from "../lib/near-empty-read.js";
+import { settleShortReads, splitShortReads } from "../ocr/short-reads.js";
 import { disagreesWithScanOcr, MAX_SCAN_OCR_COMPARE_CHARS, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES } from "../lib/scan-ocr-agreement.js";
 import { FIRST_PASS_RESULT_ARTIFACT, readFirstPassScanFill } from "../pipeline/first-pass.js";
 import { pageExtractFinishReason, recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts.js";
@@ -2681,7 +2681,7 @@ export class VisionExtractStage implements Stage {
               inputTokens: 0, outputTokens: 0, usageSource: "ocr-ledger",
               fallbackUsed: false, fallbackReason: null, text: page.text, costCents: 0,
             };
-            if (!readerOnly.has(page.pageNumber) && isShortRead(page.text)) {
+            if (!readerOnly.has(page.pageNumber) && splitShortReads([page]).short.size) {
               shortReads.set(page.pageNumber, { page, output });
               continue;
             }
@@ -4538,8 +4538,13 @@ export class VisionExtractStage implements Stage {
     const transcription = isPageTranscription({ vision: selection, outputSchema: state.run.pipeline.outputSchema });
     const replacements: CanonicalPageReplacement[] = [];
     const rejectedVision: CanonicalReconciliationDecision[] = [];
-    const pageText = (pageNumber: number) => canonicalDocument.blocks.filter((block) => block.pageNumber === pageNumber)
-      .map((block) => block.text).join("\n\n");
+    const blockTexts = new Map<number | null, string[]>();
+    for (const { pageNumber, text } of canonicalDocument.blocks) {
+      const texts = blockTexts.get(pageNumber);
+      if (texts) texts.push(text);
+      else blockTexts.set(pageNumber, [text]);
+    }
+    const pageText = (pageNumber: number) => (blockTexts.get(pageNumber) ?? []).join("\n\n");
     // Compose coexisting table-region + raster-math outputs for the same page into ONE replacement so
     // `reconcileCanonicalArtifacts` (`selectBestReplacementPerPage`) never silently drops either.
     const rasterMathByPage = new Map<number, VisionPageOutput>();
@@ -4627,7 +4632,7 @@ export class VisionExtractStage implements Stage {
                  output.text.length <= MAX_SCAN_OCR_COMPARE_CHARS) {
         comparisonOcr ??= readFirstPassScanFill(state, document, this.storage, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES);
         const ocr = (await comparisonOcr)?.pages.get(output.pageNumber);
-        if (ocr && dropsMostOfPage(ocr, output.text)) rejection = "truncated-page-replacement";
+        if (ocr && transcriptionDropsPage(ocr, output.text)) rejection = "truncated-page-replacement";
         else if (ocr && disagreesWithScanOcr(ocr, output.text)) rejection = "disagrees-with-scan-ocr";
       }
       if (rejection) {
