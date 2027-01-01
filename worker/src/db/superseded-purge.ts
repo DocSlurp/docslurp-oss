@@ -2619,6 +2619,9 @@ export async function findLiveOwnedStorageKeys(
 
   // 3. Active derived artifact references: liveness is governed strictly by the OWNING document `d`
   //    and its current run (when attached), NEVER by an earlier recording run (`ref.run_id`).
+  //    Steps 3-5 and 7 probe the normalized-key indexes per target key (LATERAL + OFFSET 0, as in step 1) and then
+  //    check the exact bucket. Joining on the bucket-aware function alone matches no index: it normalized and sorted
+  //    every reference in the database on each cleanup and spilled gigabytes of temporary files per call.
   const hasRefs = input.hasArtifactRefs ?? (await tableExists(client, "document_artifact_refs"));
   if (hasRefs) {
     const liveArtRefs = await client<{ k: string }[]>`
@@ -2627,12 +2630,17 @@ export async function findLiveOwnedStorageKeys(
         from unnest(${normalizedKeysArr}::text[], ${normalizedOwnerOrgsArr}::text[]) as t(k, owner_org_id)
       )
       select distinct tk.k
-      from document_artifact_refs ref
-      join target_keys tk
-        on public.docslurp_normalize_storage_key_for_bucket(ref.uri, ${bucket}) = tk.k
+      from target_keys tk
+      cross join lateral (
+        select r.uri, r.document_id
+        from document_artifact_refs r
+        where r.active
+          and public.docslurp_normalize_storage_key(r.uri) = tk.k
+        offset 0
+      ) ref
       join documents d on d.id = ref.document_id
       left join project_runs other_run on other_run.id = d.run_id
-      where ref.active = true
+      where public.docslurp_normalize_storage_key_for_bucket(ref.uri, ${bucket}) = tk.k
         and d.purged_at is null
         and coalesce(d.source_materialization_blocked, false) = false
         and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
@@ -2650,13 +2658,18 @@ export async function findLiveOwnedStorageKeys(
       from unnest(${normalizedKeysArr}::text[], ${normalizedOwnerOrgsArr}::text[]) as t(k, owner_org_id)
     )
     select distinct tk.k
-    from document_run_stage_states st
-    join target_keys tk
-      on st.artifact_uri is not null
-     and public.docslurp_normalize_storage_key_for_bucket(st.artifact_uri, ${bucket}) = tk.k
+    from target_keys tk
+    cross join lateral (
+      select s.artifact_uri, s.document_id
+      from document_run_stage_states s
+      where s.artifact_uri is not null
+        and public.docslurp_normalize_storage_key(s.artifact_uri) = tk.k
+      offset 0
+    ) st
     join documents d on d.id = st.document_id
     left join project_runs other_run on other_run.id = d.run_id
-    where d.purged_at is null
+    where public.docslurp_normalize_storage_key_for_bucket(st.artifact_uri, ${bucket}) = tk.k
+      and d.purged_at is null
       and coalesce(d.source_materialization_blocked, false) = false
       and (${excludeRunId}::text is null or d.run_id is distinct from ${excludeRunId}::text)
       and (${excludeDocumentId}::text is null or d.id is distinct from ${excludeDocumentId}::text)
@@ -2672,12 +2685,17 @@ export async function findLiveOwnedStorageKeys(
       from unnest(${normalizedKeysArr}::text[], ${normalizedOwnerOrgsArr}::text[]) as t(k, owner_org_id)
     )
     select distinct tk.k
-    from project_run_stage_states st
-    join target_keys tk
-      on st.artifact_uri is not null
-     and public.docslurp_normalize_storage_key_for_bucket(st.artifact_uri, ${bucket}) = tk.k
+    from target_keys tk
+    cross join lateral (
+      select s.artifact_uri, s.run_id
+      from project_run_stage_states s
+      where s.artifact_uri is not null
+        and public.docslurp_normalize_storage_key(s.artifact_uri) = tk.k
+      offset 0
+    ) st
     join project_runs other_run on other_run.id = st.run_id
-    where (${excludeRunId}::text is null or other_run.id is distinct from ${excludeRunId}::text)
+    where public.docslurp_normalize_storage_key_for_bucket(st.artifact_uri, ${bucket}) = tk.k
+      and (${excludeRunId}::text is null or other_run.id is distinct from ${excludeRunId}::text)
       and other_run.artifacts_purged_at is null
       and (tk.owner_org_id is null or other_run.org_id = tk.owner_org_id or other_run.org_id is null)
   `;
@@ -2687,23 +2705,27 @@ export async function findLiveOwnedStorageKeys(
     with target_keys as (
       select t.k, t.owner_org_id
       from unnest(${normalizedKeysArr}::text[], ${normalizedOwnerOrgsArr}::text[]) as t(k, owner_org_id)
-    ),
-    live_map_keys as (
-      select pr.org_id, public.docslurp_normalize_storage_key_for_bucket(a.value, ${bucket}) as k
-      from project_runs pr
-      cross join lateral jsonb_each_text(pr.artifacts) as a(key, value)
-      where (${excludeRunId}::text is null or pr.id is distinct from ${excludeRunId}::text)
-        and (${excludeDocumentId}::text is null or not starts_with(a.key, ${excludeDocumentId}::text || ':'))
-        and pr.artifacts_purged_at is null
-        and jsonb_typeof(pr.artifacts) = 'object'
-        and pr.artifacts <> '{}'::jsonb
-        and (a.value ~* '^s3://' or position('/' in a.value) > 0)
     )
     select distinct tk.k
-    from live_map_keys lm
-    join target_keys tk
-      on tk.k = lm.k
-     and (tk.owner_org_id is null or lm.org_id = tk.owner_org_id or lm.org_id is null)
+    from target_keys tk
+    cross join lateral (
+      select r.id, r.org_id, r.artifacts
+      from project_runs r
+      where r.artifacts_purged_at is null
+        and jsonb_typeof(r.artifacts) = 'object'
+        and r.artifacts <> '{}'::jsonb
+        and public.docslurp_normalized_artifact_uris(r.artifacts) @> array[tk.k]
+      offset 0
+    ) pr
+    where (${excludeRunId}::text is null or pr.id is distinct from ${excludeRunId}::text)
+      and (tk.owner_org_id is null or pr.org_id = tk.owner_org_id or pr.org_id is null)
+      and exists (
+        select 1
+        from jsonb_each_text(pr.artifacts) as a(key, value)
+        where (${excludeDocumentId}::text is null or not starts_with(a.key, ${excludeDocumentId}::text || ':'))
+          and (a.value ~* '^s3://' or position('/' in a.value) > 0)
+          and public.docslurp_normalize_storage_key_for_bucket(a.value, ${bucket}) = tk.k
+      )
   `;
   for (const r of liveRunMapRefs) durableProtectedKeys.add(r.k);
 
@@ -2930,12 +2952,17 @@ export async function findLiveOwnedStorageKeys(
       select distinct
         tk.k,
         (us.org_id is not null and tk.actual_org_id is not null and us.org_id <> tk.actual_org_id) as cross_org
-      from upload_session_files usf
-      join target_keys tk
-        on public.docslurp_normalize_storage_key_for_bucket(usf.source_key, ${bucket}) = tk.k
+      from target_keys tk
+      cross join lateral (
+        select f.source_key, f.session_id
+        from upload_session_files f
+        where f.status not in ('aborted', 'rejected')
+          and public.docslurp_normalize_storage_key(f.source_key) = tk.k
+        offset 0
+      ) usf
       join upload_sessions us on us.id = usf.session_id
-      where us.status in ('initializing', 'pending', 'uploading', 'ingesting')
-        and usf.status not in ('aborted', 'rejected')
+      where public.docslurp_normalize_storage_key_for_bucket(usf.source_key, ${bucket}) = tk.k
+        and us.status in ('initializing', 'pending', 'uploading', 'ingesting')
         and (tk.owner_org_id is null or us.org_id = tk.owner_org_id or us.org_id is null)
     `;
     for (const r of liveUploadRefs) {
