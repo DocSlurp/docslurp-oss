@@ -29,5 +29,7 @@ export async function connectLanceDb(uri: string): Promise<Connection> {
   const traced = await withLanceS3Proxy(uri, config.storageOptions);
   // s3+ddb:// roots commit through DynamoDB; withLanceDdb adds ?ddbTableName= and the credential-splitting proxy.
   const { uri: connectUri, storageOptions } = await withLanceDdb(uri, traced, config);
-  return await withDependencySpan("lancedb.connect", { "db.system.name": "lancedb", "docslurp.dependency.type": "vector", "docslurp.dependency.provider": "lancedb", "docslurp.dependency.operation": "connect", "docslurp.dependency.phase": "adapter" }, () => connect(connectUri, storageOptions ? { storageOptions } : undefined, workerLanceSession().session));
+  return await withDependencySpan("lancedb.connect", { "db.system.name": "lancedb", "docslurp.dependency.type": "vector", "docslurp.dependency.provider": "lancedb", "docslurp.dependency.operation": "connect", "docslurp.dependency.phase": "adapter" }, () =>
+    // The session goes in the options: with a URI first, connect() ignores a third argument and uses a private default-size cache.
+    connect(connectUri, { session: workerLanceSession().session, ...(storageOptions ? { storageOptions } : {}) }));
 }
