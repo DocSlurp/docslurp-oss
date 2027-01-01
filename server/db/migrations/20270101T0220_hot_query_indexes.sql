@@ -44,6 +44,11 @@ CREATE INDEX IF NOT EXISTS chunk_entities_run_id_idx ON chunk_entities (run_id) 
 CREATE INDEX IF NOT EXISTS chunk_entities_node_id_idx ON chunk_entities (node_id);
 --> statement-breakpoint
 
+-- It expands and normalizes a whole artifact map, which the default cost hides: the planner then reads every run's map
+-- instead of using project_runs_live_artifact_uris_gin_idx. A cost changes plans only, never results.
+ALTER FUNCTION public.docslurp_normalized_artifact_uris(jsonb) COST 10000;
+--> statement-breakpoint
+
 -- Time windows over all usage (provider cost loss, settled totals, cost mix, budget sweeps). The BRIN index from 0198
 -- expected rows in created_at order, but updates (document_id set null on delete) move old rows into recent pages, so a
 -- few hours' window read several times as many rows as it returned.

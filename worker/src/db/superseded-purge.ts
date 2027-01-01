@@ -2701,26 +2701,21 @@ export async function findLiveOwnedStorageKeys(
   `;
   for (const r of liveRunStageRefs) durableProtectedKeys.add(r.k);
 
-  // The index only picks the candidate runs. Each candidate's map is then expanded once and hash-joined to the keys:
-  // re-expanding it per matching key is quadratic on maps that hold tens of thousands of slots.
+  // One overlap test over all keys picks the candidate runs, so every map is read at most once whether the planner uses
+  // the index or not. Each candidate's map is then expanded once and hash-joined to the keys, where organizations are
+  // checked per key. Testing or expanding maps per key is quadratic on maps that hold tens of thousands of slots.
   const liveRunMapRefs = await client<{ k: string }[]>`
     with target_keys as (
       select t.k, t.owner_org_id
       from unnest(${normalizedKeysArr}::text[], ${normalizedOwnerOrgsArr}::text[]) as t(k, owner_org_id)
     ), candidate_runs as materialized (
-      select distinct pr.id
-      from target_keys tk
-      cross join lateral (
-        select r.id, r.org_id
-        from project_runs r
-        where r.artifacts_purged_at is null
-          and jsonb_typeof(r.artifacts) = 'object'
-          and r.artifacts <> '{}'::jsonb
-          and public.docslurp_normalized_artifact_uris(r.artifacts) @> array[tk.k]
-        offset 0
-      ) pr
-      where (${excludeRunId}::text is null or pr.id is distinct from ${excludeRunId}::text)
-        and (tk.owner_org_id is null or pr.org_id = tk.owner_org_id or pr.org_id is null)
+      select r.id
+      from project_runs r
+      where r.artifacts_purged_at is null
+        and jsonb_typeof(r.artifacts) = 'object'
+        and r.artifacts <> '{}'::jsonb
+        and public.docslurp_normalized_artifact_uris(r.artifacts) && ${normalizedKeysArr}::text[]
+        and (${excludeRunId}::text is null or r.id is distinct from ${excludeRunId}::text)
     ), map_keys as materialized (
       select distinct r.org_id, public.docslurp_normalize_storage_key_for_bucket(a.value, ${bucket}) as k
       from candidate_runs c
