@@ -29,6 +29,8 @@ import type { AdaptivePageRoutingEntry } from "@docslurp/shared";
 import { createHostedOcrReader } from "../ocr/hosted-reader.js";
 import { mayHaveHtmlTables, storeEmbedTableCells, type StoreEmbedTableCellsStats } from "./embed-table-cells.js";
 import { visionRunMayReadPages, visionSkipsTextNativeSource } from "../lib/vision-reads-pages.js";
+import { dropsMostOfPage, isShortRead, transcriptionDropsPage } from "../lib/near-empty-read.js";
+import { settleShortReads } from "../ocr/short-reads.js";
 import { disagreesWithScanOcr, MAX_SCAN_OCR_COMPARE_CHARS, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES } from "../lib/scan-ocr-agreement.js";
 import { FIRST_PASS_RESULT_ARTIFACT, readFirstPassScanFill } from "../pipeline/first-pass.js";
 import { pageExtractFinishReason, recordPageExtracts, visionPageRecords } from "../pipeline/page-extracts.js";
@@ -40,7 +42,7 @@ import { OcrBoundaryFailure, OcrDeterministicFailure, OcrInfrastructureError, Oc
 import { affordableImageFrames, authorizeImageFrames, authorizeImageRead, authorizeOcrRead, refuseUnfundedImageFrames } from "../ocr/image-frames.js";
 import { isRasterFitRefusal, RasterFitUnavailableError, rasterUploadLongEdge, visionImageMaxBytes } from "../lib/raster-fit.js";
 import { sniffedPdf } from "../lib/sniffed-pdf.js";
-import { ocrDocument } from "../ocr/read-document.js";
+import { ocrDocument, type OcrDocumentPage } from "../ocr/read-document.js";
 import { OCR_PDF_BATCH_PAGES } from "./extract-markdown.js";
 import { OCR_BOUNDARY_FAILED } from "../routing/executors/run.js";
 import { imageOrientationEnabled, normalizeImageOrientation, normalizeImageOrientationOrKeep, chooseOrientedVisionImage, withOrientationAdmission, reserveOrientationAttempt } from "../lib/image-orientation.js";
@@ -49,7 +51,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   privacyModeAllowsHosted,
-  agreementTokens,
   orgScopedCacheKey,
   adaptiveRoutingDecisionSurfaceSchema,
   canonicalDocumentSchema,
@@ -2642,6 +2643,9 @@ export class VisionExtractStage implements Stage {
     // Funding/spend-check/policy authorization stays outside the recoverable fallback catch so unfunded runs fail closed.
     const uprightPages = pages.filter((page) => !scanned.has(page));
     const readerFailedPages = new Set<number>();
+    // Short reads of pages without readable text of their own: the OCR engine reads them too, and the fuller read stands.
+    // A reader-only page has its embedded layer to weigh the read against (the near-empty check at reconciliation).
+    const shortReads = new Map<number, { page: OcrDocumentPage; output: VisionPageOutput }>();
     if (!recogniserOnly && uprightPages.length > 0 && autoScanReaderAllows(state.run.pipeline, state.run.orgId) && Boolean(autoScanPageImageReaderProvider())) {
       const pageFacts = await this.loadDopplerPageFacts(state, document);
       const readByReader = new Set<number>();
@@ -2670,14 +2674,19 @@ export class VisionExtractStage implements Stage {
           const latencyMs = Date.now() - started;
           for (const page of batch.pages) {
             if (!batchPages.includes(page.pageNumber) || !ocrPageHasWords(page.text)) continue;
-            readByReader.add(page.pageNumber);
-            outputs.push({
+            const output: VisionPageOutput = {
               pageNumber: page.pageNumber, runtime: "ocr-vm", model: "page-ocr", prompt: "", baseUrl: null,
               reader: page.reader,
               latencyMs: Math.round(latencyMs / Math.max(1, batch.pages.length)),
               inputTokens: 0, outputTokens: 0, usageSource: "ocr-ledger",
               fallbackUsed: false, fallbackReason: null, text: page.text, costCents: 0,
-            });
+            };
+            if (!readerOnly.has(page.pageNumber) && isShortRead(page.text)) {
+              shortReads.set(page.pageNumber, { page, output });
+              continue;
+            }
+            readByReader.add(page.pageNumber);
+            outputs.push(output);
           }
         }
       }
@@ -2707,7 +2716,13 @@ export class VisionExtractStage implements Stage {
       for (let start = 0; start < group.length; start += OCR_PDF_BATCH_PAGES) jobs.push({ pdfShape, batch: group.slice(start, start + OCR_PDF_BATCH_PAGES) });
     }
     for (const { pdfShape, batch } of jobs) {
-      await authorizeOcrRead(state, document.id, batch.length, "pdf-batch");
+      // A short read's page is already authorized and charged (one OCR page per run): its second read asks for nothing more.
+      const unread = batch.filter((page) => !shortReads.has(page));
+      const short = new Map(batch.flatMap((page) => {
+        const held = shortReads.get(page);
+        return held ? [[page, held.page] as const] : [];
+      }));
+      if (unread.length) await authorizeOcrRead(state, document.id, unread.length, "pdf-batch");
       const started = Date.now();
       let result: Awaited<ReturnType<typeof ocrDocument>>;
       try {
@@ -2715,20 +2730,33 @@ export class VisionExtractStage implements Stage {
           stage: this.name, ...(signal ? { signal } : {}) });
       } catch (error) {
         if (recogniserOnly) rethrowIfTeardown(error);
+        if (!unread.length) {
+          // Only short reads were being checked: the reader's text stands when the engine is down.
+          rethrowIfTeardown(error);
+          if (signal?.aborted) throw error;
+          console.warn(`[ocr] short-read-check-skipped document=${document.id} pages=${batch.join(",")} reason=${formatLogError(error)}`);
+          for (const page of batch) outputs.push(shortReads.get(page)!.output);
+          continue;
+        }
         // An OCR boundary that could not run is retried; on the stage's last attempt its pages are skipped as failed
         // (the document keeps its other pages) instead of failing the stage.
         const exhausted = !recogniserOnly && ocrInfrastructureExhausted(error);
         if (signal?.aborted || (error instanceof OcrInfrastructureError && !exhausted) || (recogniserOnly && !isDocumentLevelFailure(error, signal))) throw error;
-        console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${batch.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${formatLogError(error)}`);
+        console.error(`[ocr] mixed-scan-pages-failed document=${document.id} pages=${unread.join(",")} ${exhausted ? `infrastructureExhausted=true cause=${errorCauseCode(error)} ` : ""}reason=${formatLogError(error)}`);
         if (exhausted) noteOcrOutageDegraded(document.id);
-        for (const page of batch) skip(page, "failed");
+        for (const page of unread) skip(page, "failed");
+        for (const page of short.keys()) outputs.push(shortReads.get(page)!.output);
         continue;
       }
       const latencyMs = Date.now() - started;
       const read = new Set<number>();
-      for (const page of result.pages) {
+      for (const page of settleShortReads(short, result.pages, `[ocr] mixed-scan-pages document=${document.id}`)) {
         if (!batch.includes(page.pageNumber)) continue;
         read.add(page.pageNumber);
+        if (short.get(page.pageNumber) === page) {
+          outputs.push(shortReads.get(page.pageNumber)!.output);
+          continue;
+        }
         outputs.push({
           pageNumber: page.pageNumber, runtime: "ocr-vm", model: "page-ocr", prompt: "", baseUrl: null,
           ...(typeof (page as { reader?: unknown }).reader === "string" ? { reader: (page as { reader: string }).reader } : {}),
@@ -4589,17 +4617,18 @@ export class VisionExtractStage implements Stage {
         rejection = "no-usable-vision-text";
       } else if (!output.mixedRasterRegion && output.runtime === "ocr-vm" && !append) {
         // Protect already-readable embedded OCR layers (script-aware across Latin and CJK/Thai) from drastic truncation.
-        const existingPage = pageText(output.pageNumber);
-        const existingTokens = existingPage.trim() ? agreementTokens(existingPage).length : 0;
-        const outputTokens = output.text.trim() ? agreementTokens(output.text).length : 0;
-        if (existingTokens >= 40 && outputTokens < existingTokens * 0.25) {
-          rejection = "truncated-ocr-replacement";
-        }
+        if (dropsMostOfPage(pageText(output.pageNumber), output.text)) rejection = "truncated-ocr-replacement";
+      } else if (transcription && !output.mixedRasterRegion && !append && !caption &&
+                 transcriptionDropsPage(pageText(output.pageNumber), output.text)) {
+        // A model can stop after a heading and still report a complete answer: the page keeps its readable text.
+        rejection = "truncated-page-replacement";
+        console.warn(`[vision] near-empty-read document=${document.id} page=${output.pageNumber} kept=existing-text`);
       } else if (hasSavedOcr && transcription && !output.mixedRasterRegion && output.runtime !== "ocr-vm" &&
                  output.text.length <= MAX_SCAN_OCR_COMPARE_CHARS) {
         comparisonOcr ??= readFirstPassScanFill(state, document, this.storage, MAX_SCAN_OCR_COMPARE_CHECKPOINT_BYTES);
         const ocr = (await comparisonOcr)?.pages.get(output.pageNumber);
-        if (ocr && disagreesWithScanOcr(ocr, output.text)) rejection = "disagrees-with-scan-ocr";
+        if (ocr && dropsMostOfPage(ocr, output.text)) rejection = "truncated-page-replacement";
+        else if (ocr && disagreesWithScanOcr(ocr, output.text)) rejection = "disagrees-with-scan-ocr";
       }
       if (rejection) {
         rejectedVision.push({ pageNumber: output.pageNumber, outcome: "rejected", reason: rejection,

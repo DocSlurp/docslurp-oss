@@ -154,6 +154,28 @@ describe("summary evidence follows the current markdown", () => {
     },
   );
 
+  it.each([
+    { name: "a near-empty model read", vision: "Table 3. Shipments", prompt: "<OCR>", kept: true },
+    { name: "a near-empty read beside saved OCR only", vision: "Table 3. Shipments", prompt: "<OCR>", kept: true, scanned: true },
+    { name: "a short answer to a custom prompt", vision: "Total 42 crates", prompt: "Return only the total.", kept: false },
+    { name: "a short image description", vision: "A jacket on a hanger", prompt: "<OCR>", kept: true, caption: "figure" },
+  ])("weighs a whole-page read against the page's readable text: $name", async ({ vision, prompt, kept, scanned, caption }) => {
+    const ctx = setup();
+    const full = "The MVIDIA manifest lists graphics cards, leather jackets, crate numbers and harbour inspections for the week. ".repeat(10).trim();
+    seedExtraction(ctx, `${scanned ? "" : full}\fNative page`);
+    if (scanned) await seedScanFallback(ctx, `${full}\fOlder reading of page two`);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const stage = new VisionExtractStage({} as CommandRunner, ctx.storage as unknown as ArtifactStore, fromEnv(), {} as PdfRasterCache);
+    const result = await (stage as unknown as {
+      reconcileExtractionArtifacts: (...args: unknown[]) => Promise<{ markdown: string; decisions: Array<{ outcome: string; reason: string }> }>;
+    }).reconcileExtractionArtifacts(ctx.state, ctx.document, { prompt },
+      [{ pageNumber: 1, text: vision, model: "vision-test", ...(caption ? { caption } : {}) }], ctx.storage.uri("u1/run-1/vision/doc-1.json"));
+    expect(result.markdown.includes(full)).toBe(kept);
+    expect(result.markdown.includes(vision)).toBe(!kept || Boolean(caption));
+    expect(result.decisions.some(({ reason }) => reason === "truncated-page-replacement")).toBe(kept && !caption);
+    warn.mockRestore();
+  });
+
   it.each(["under-cap", "over-cap", "large-vision-output"] as const)(
     "keeps the optional comparison bounded and preserves the independent OCR fallback: %s", async (mode) => {
       const ctx = setup();
