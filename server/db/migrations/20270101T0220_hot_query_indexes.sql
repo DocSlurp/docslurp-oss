@@ -63,7 +63,7 @@ END IF; END $$;
 
 -- It expands and normalizes a whole artifact map, which the default cost hides: the planner then reads every run's map
 -- instead of using project_runs_live_artifact_uris_gin_idx. A cost changes plans only, never results.
-ALTER FUNCTION public.docslurp_normalized_artifact_uris(jsonb) COST 10000;
+ALTER FUNCTION public.docslurp_normalized_artifact_uris(jsonb) COST 50000;
 --> statement-breakpoint
 
 -- Time windows over all usage (provider cost loss, settled totals, cost mix, budget sweeps). The BRIN index from 0198

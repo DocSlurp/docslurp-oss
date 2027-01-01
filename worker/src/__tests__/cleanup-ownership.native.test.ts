@@ -8,7 +8,8 @@ const url = process.env.NATIVE_PG_TESTS === "1" ? process.env.DATABASE_URL : und
 const BUCKET = "cleanown-bucket";
 const ROWS = 4_000;
 
-describe.skipIf(!url)("findLiveOwnedStorageKeys on a populated database", () => {
+// Other native test files load the same database at the same time, so these get more than the default 5 s.
+describe.skipIf(!url)("findLiveOwnedStorageKeys on a populated database", { timeout: 30_000 }, () => {
   let pg: postgres.Sql<Record<string, unknown>>;
   const key = (org: string, run: string, name: string) => `cleanown-user-${org}/cleanown-run-${org}-${run}/markdown/${name}.md`;
 
