@@ -20,7 +20,7 @@ import { resetPageReaderWarmForTest } from "../page-reader-warm.js";
 import { ocrDocument, type OcrDocumentInput } from "../read-document.js";
 
 const RECOGNISED = "MVIDIA GPU 12";
-const READ = "# MVIDIA shipment\n\n$$12 \\times 4 = 48$$";
+const READ = `# MVIDIA shipment\n\n$$12 \\times 4 = 48$$\n\n${Array.from({ length: 45 }, (_, i) => `crate${i}`).join(" ")}`;
 type Read = PageImageReaderProvider["read"];
 const answers: Read = async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "read" as const, markdown: READ })), usage: [] });
 
@@ -48,6 +48,8 @@ interface Setup {
   /** PNG bytes of a frame rendered at `edge`, over the reader's 1 MiB cap when large. */
   pngBytes?: (edge: number) => number;
   renderText?: string;
+  /** What the recogniser reads, and its mean confidence. */
+  recognised?: { text: string; meanConfidence: number | null };
   read?: Read;
   provider?: Partial<PageImageReaderProvider>;
   supportsRenderOnly?: boolean;
@@ -74,7 +76,8 @@ function setup(options: Setup = {}) {
   state.pageReaderBudget = new InMemoryPageReaderOrgBudget();
   const total = options.frames ?? 1;
   const { runner, jobs } = fakeOcrRunner((job) => Array.from({ length: Math.min(total, job.maxFrames) }, (_, index) => ({
-    frame: index + 1, ...((job.renderOnly && !options.renderText) || options.blank ? { recogniser: null } : {}), text: job.renderOnly ? options.renderText ?? "" : options.blank ? "" : RECOGNISED, image: !options.blank && !!job.escalation, meanConfidence: 0.1,
+    frame: index + 1, ...((job.renderOnly && !options.renderText) || options.blank ? { recogniser: null } : {}), text: job.renderOnly ? options.renderText ?? "" : options.blank ? "" : options.recognised?.text ?? RECOGNISED, image: !options.blank && !!job.escalation,
+    meanConfidence: options.recognised ? options.recognised.meanConfidence : 0.1,
   })));
   const respond = runner.run.getMockImplementation()!;
   let calls = 0;
@@ -417,6 +420,70 @@ describe("Auto images, reader first", () => {
       expect((await ocrDocument(run.input)).pages[0]!.text).toBe(READ);
       expect(run.passes()).toEqual(["recognise", "render"]);
       expect(run.compute()).toEqual(["ppocr-v6-small", "image-render"]);
+    });
+  });
+
+  describe("a near-empty first read", () => {
+    const EMPTY = "<table>\n<tbody>\n<tr><td></td></tr>\n</tbody>\n</table>";
+    const PAGE = Array.from({ length: 120 }, (_, i) => `jacket${i} order`).join(" ");
+    const reads = (markdown: string): Read => async (job) => ({ results: job.pages.map((page) => ({ key: page.key, status: "read" as const, markdown })), usage: [] });
+
+    it("keeps the recogniser's confident read of a page the reader dropped, charged once", async () => {
+      const run = setup({ read: reads(EMPTY), recognised: { text: PAGE, meanConfidence: 0.97 } });
+      const result = await ocrDocument(run.input);
+      expect(result.pages).toEqual([expect.objectContaining({ text: PAGE, reader: "multi", confidence: 0.97, sourceWidth: 2400, sourceHeight: 1200 })]);
+      expect(run.passes()).toEqual(["render", "recognise"]);
+      expect(run.read).toHaveBeenCalledOnce();
+      expect(run.charges()).toHaveLength(1);
+      expect(result.chargedPages).toEqual([1]);
+      expect(run.beforeCharging.mock.calls).toEqual([[1]]);
+      expect(run.compute()).toEqual(["image-render", "ppocr-v6-small"]);
+      expect(await run.leftovers()).toEqual([]);
+    });
+
+    it.each([
+      ["the page really is short", { text: "MVIDIA Export Handbook", meanConfidence: 0.99 }],
+      ["the recogniser is unsure", { text: PAGE, meanConfidence: 0.6 }],
+      ["the recogniser reports no confidence", { text: PAGE, meanConfidence: null }],
+    ])("keeps the reader's text when %s", async (_label, recognised) => {
+      const run = setup({ read: reads("# MVIDIA Export Handbook"), recognised });
+      const result = await ocrDocument(run.input);
+      expect(result.pages[0]).toMatchObject({ text: "# MVIDIA Export Handbook", reader: "page-reader:scan-reader" });
+      expect(run.passes()).toEqual(["render", "recognise"]);
+      expect(run.charges()).toHaveLength(1);
+    });
+
+    it("keeps the reader's text when the check cannot run", async () => {
+      const run = setup({ read: reads("# MVIDIA Export Handbook"), fail: (job) => (job.renderOnly ? null : new Error("VM gone")) });
+      const result = await ocrDocument(run.input);
+      expect(result.pages[0]!.text).toBe("# MVIDIA Export Handbook");
+      expect(run.charges()).toHaveLength(1);
+      expect(await run.leftovers()).toEqual([]);
+    });
+
+    it("never hides a teardown failure or a cancellation in the check", async () => {
+      const stuck = new CommandTeardownError("stuck", {} as never);
+      const torn = setup({ read: reads(EMPTY), fail: (job) => (job.renderOnly ? null : stuck) });
+      await expect(ocrDocument(torn.input)).rejects.toBe(stuck);
+      resetExtractorPluginsForTest();
+      const controller = new AbortController();
+      const cancelled = setup({ read: reads(EMPTY), input: { signal: controller.signal }, fail: (job) => {
+        if (job.renderOnly) return null;
+        controller.abort(new Error("cancelled"));
+        return new Error("killed");
+      } });
+      await expect(ocrDocument(cancelled.input)).rejects.toThrow();
+      expect(await cancelled.leftovers()).toEqual([]);
+    });
+
+    it("keeps the recogniser's words when the smaller render's read dropped them", async () => {
+      const run = setup({ pngBytes: (edge) => (edge === 2000 ? 2 << 20 : 0), provider: { isReady: () => false },
+        read: reads(EMPTY), recognised: { text: PAGE, meanConfidence: 0.97 } });
+      const result = await ocrDocument(run.input);
+      expect(run.passes()).toEqual(["recognise", "render"]);
+      expect(run.read).toHaveBeenCalledOnce();
+      expect(result.pages[0]!.text).toBe(PAGE);
+      expect(run.charges()).toHaveLength(1);
     });
   });
 });

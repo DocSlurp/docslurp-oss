@@ -26,7 +26,8 @@ import { OcrRefusedError, resolveOcrMode } from "./mode.js";
 import { ladderForbidsVision } from "@docslurp/shared";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import { sandboxedOcrProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
-import { autoImageReaderCanServe, autoImageReaderFor, pageReaderImageBounds, ocrPageReaderKeepFrames, ocrPageReaderMode, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
+import { autoImageReaderCanServe, autoImageReaderFor, pageReaderImageBounds, ocrPageReaderKeepFrames, ocrPageReaderMode, readerKeepsRecognisedWords, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
+import { settleShortReads, splitShortReads } from "./short-reads.js";
 
 export interface OcrDocumentInput {
   runner: Pick<CommandRunner, "run" | "sandboxedOcrRead" | "localOcrRead">;
@@ -335,12 +336,47 @@ async function readImageReaderFirst(input: OcrDocumentInput, env: NodeJS.Process
     // The full-size render keeps its dimensions, rulings and rendition; only the text comes from the smaller one.
     page.text = read.text;
     page.recogniser = read.recogniser;
+    await checkShortImageRead(input, page, env);
     console.log(`[ocr] reader-first document=${documentId} result=read resized=${target ?? 0} ms=${Date.now() - startedAt}`);
     kept = null;
     return { outcome: rendered, readerTried: true, pageReader };
   } finally {
     await smaller?.dispose();
     await kept?.dispose();
+  }
+}
+
+/**
+ * A short first read of an image is a nearly empty image or one the reader dropped: the recogniser reads it too, and the
+ * fuller read stands, as for a scanned PDF page (short-reads.ts). The page is already charged once, so this adds compute
+ * only. The check is optional: when the recogniser cannot run, the reader's text stands.
+ */
+async function checkShortImageRead(input: OcrDocumentInput, page: OcrPageRead, env: NodeJS.ProcessEnv): Promise<void> {
+  const { short } = splitShortReads<OcrDocumentPage>([{ pageNumber: page.pageNumber, text: page.text, reader: page.recogniser }]);
+  if (!short.size) return;
+  const { documentId, signal } = input;
+  let second: OcrReadOutcome | null = null;
+  try {
+    second = await readWithOcr(input.runner, {
+      source: input.source, kind: "image", maxFrames: 1, escalation: false,
+      ...(input.languageSetting ? { languageSetting: input.languageSetting } : {}),
+      ...(signal ? { signal } : {}), env,
+    });
+    recordOcrCompute(input.state.usageLedger, documentId, second, { stage: input.stage, kind: "image" }, []);
+    const recognised = second.pages.find((read) => read.pageNumber === page.pageNumber);
+    if (!recognised) return;
+    const [kept] = settleShortReads(short, [{ pageNumber: page.pageNumber, text: recognised.text, reader: recognised.recogniser,
+      confidence: recognised.meanConfidence }], `[ocr] image document=${documentId}`);
+    if (kept?.reader !== recognised.recogniser) return;
+    page.text = recognised.text;
+    page.recogniser = recognised.recogniser;
+    page.meanConfidence = recognised.meanConfidence;
+  } catch (error) {
+    rethrowIfTeardown(error);
+    if (signal?.aborted) throw error;
+    console.warn(`[ocr] short-read-check-skipped document=${documentId} pages=${page.pageNumber} reason=${formatLogError(error)}`);
+  } finally {
+    await second?.dispose();
   }
 }
 
@@ -400,12 +436,15 @@ async function retryOversizedImage(
     const result = await readOcrPagesWithConfiguredReader(smaller, {
       autoImage: true, state, documentId, ...(signal ? { signal } : {}),
     }, env);
-    if (result?.replaced === 1) {
+    // The smaller render was read without the original recognition beside it: compare them before it replaces that text.
+    const keeps = result?.replaced === 1 && readerKeepsRecognisedWords(first, page.text);
+    if (result?.replaced === 1 && !keeps) console.log(`[ocr] page-reader document=${documentId} page=1 kept=recogniser reason=reader-dropped-words`);
+    if (keeps) {
       first.text = page.text;
       first.recogniser = page.recogniser;
       first.escalation = null;
     }
-    console.log(`[ocr] reader resize document=${documentId} edge=${edge} target=${target} replaced=${result?.replaced ?? 0}`);
+    console.log(`[ocr] reader resize document=${documentId} edge=${edge} target=${target} replaced=${keeps ? 1 : 0}`);
     return result;
   } finally {
     await smaller.dispose();
