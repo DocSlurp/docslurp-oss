@@ -1,7 +1,8 @@
--- Indexes for queries that still scanned whole tables. Every build is a plain CREATE INDEX IF NOT EXISTS in one
+-- Indexes for queries that still scanned whole tables. Every missing index is built with a plain CREATE INDEX in one
 -- transaction, so each table's writes wait from its build until the migration commits; usage_events, the largest,
 -- comes last. On a large live database, first create these indexes with CREATE INDEX CONCURRENTLY under the same names
--- and definitions; the migration then skips them.
+-- and definitions. The migration skips those by name, without the table lock that CREATE INDEX IF NOT EXISTS takes even
+-- when the index is there (which would wait behind long cleanup transactions).
 SET LOCAL lock_timeout = '5s';
 --> statement-breakpoint
 
@@ -23,25 +24,41 @@ END $$;
 
 -- The cleanup drain's claim: due rows of any attempt count (storage_cleanup_queue_due_idx covers attempts < 10 only, so
 -- the OR in the claim read the whole queue for every row it took).
-CREATE INDEX IF NOT EXISTS storage_cleanup_queue_not_before_idx ON storage_cleanup_queue (not_before);
+DO $$ BEGIN IF to_regclass('public.storage_cleanup_queue_not_before_idx') IS NULL THEN
+  CREATE INDEX storage_cleanup_queue_not_before_idx ON public.storage_cleanup_queue (not_before);
+END IF; END $$;
 --> statement-breakpoint
 
 -- The newest valid price per offer, read for every compute admission.
-CREATE INDEX IF NOT EXISTS compute_price_observations_offer_idx ON compute_price_observations (offer_id, observed_at DESC, id DESC);
+DO $$ BEGIN IF to_regclass('public.compute_price_observations_offer_idx') IS NULL THEN
+  CREATE INDEX compute_price_observations_offer_idx ON public.compute_price_observations (offer_id, observed_at DESC, id DESC);
+END IF; END $$;
 --> statement-breakpoint
 
 -- Foreign keys without an index on the child column: each deleted run or graph node scanned these tables once per key.
-CREATE INDEX IF NOT EXISTS kg_nodes_run_id_idx ON kg_nodes (run_id) WHERE run_id IS NOT NULL;
+DO $$ BEGIN IF to_regclass('public.kg_nodes_run_id_idx') IS NULL THEN
+  CREATE INDEX kg_nodes_run_id_idx ON public.kg_nodes (run_id) WHERE run_id IS NOT NULL;
+END IF; END $$;
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS kg_edges_run_id_idx ON kg_edges (run_id) WHERE run_id IS NOT NULL;
+DO $$ BEGIN IF to_regclass('public.kg_edges_run_id_idx') IS NULL THEN
+  CREATE INDEX kg_edges_run_id_idx ON public.kg_edges (run_id) WHERE run_id IS NOT NULL;
+END IF; END $$;
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS kg_edges_source_node_id_idx ON kg_edges (source_node_id);
+DO $$ BEGIN IF to_regclass('public.kg_edges_source_node_id_idx') IS NULL THEN
+  CREATE INDEX kg_edges_source_node_id_idx ON public.kg_edges (source_node_id);
+END IF; END $$;
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS kg_edges_target_node_id_idx ON kg_edges (target_node_id);
+DO $$ BEGIN IF to_regclass('public.kg_edges_target_node_id_idx') IS NULL THEN
+  CREATE INDEX kg_edges_target_node_id_idx ON public.kg_edges (target_node_id);
+END IF; END $$;
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS chunk_entities_run_id_idx ON chunk_entities (run_id) WHERE run_id IS NOT NULL;
+DO $$ BEGIN IF to_regclass('public.chunk_entities_run_id_idx') IS NULL THEN
+  CREATE INDEX chunk_entities_run_id_idx ON public.chunk_entities (run_id) WHERE run_id IS NOT NULL;
+END IF; END $$;
 --> statement-breakpoint
-CREATE INDEX IF NOT EXISTS chunk_entities_node_id_idx ON chunk_entities (node_id);
+DO $$ BEGIN IF to_regclass('public.chunk_entities_node_id_idx') IS NULL THEN
+  CREATE INDEX chunk_entities_node_id_idx ON public.chunk_entities (node_id);
+END IF; END $$;
 --> statement-breakpoint
 
 -- It expands and normalizes a whole artifact map, which the default cost hides: the planner then reads every run's map
@@ -52,4 +69,6 @@ ALTER FUNCTION public.docslurp_normalized_artifact_uris(jsonb) COST 10000;
 -- Time windows over all usage (provider cost loss, settled totals, cost mix, budget sweeps). The BRIN index from 0198
 -- expected rows in created_at order, but updates (document_id set null on delete) move old rows into recent pages, so a
 -- few hours' window read several times as many rows as it returned.
-CREATE INDEX IF NOT EXISTS usage_events_created_at_idx ON usage_events (created_at);
+DO $$ BEGIN IF to_regclass('public.usage_events_created_at_idx') IS NULL THEN
+  CREATE INDEX usage_events_created_at_idx ON public.usage_events (created_at);
+END IF; END $$;
