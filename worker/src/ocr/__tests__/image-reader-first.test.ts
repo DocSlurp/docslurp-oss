@@ -483,7 +483,26 @@ describe("Auto images, reader first", () => {
       expect(run.passes()).toEqual(["recognise", "render"]);
       expect(run.read).toHaveBeenCalledOnce();
       expect(result.pages[0]!.text).toBe(PAGE);
+      expect(result.pageReader).toMatchObject({ replaced: 0, empty: 1 });
+      // A stage retry replays the recognition with the smaller PNG and asks the reader again: the same text stands.
+      expect((await ocrDocument(run.input)).pages[0]!.text).toBe(PAGE);
       expect(run.charges()).toHaveLength(1);
+    });
+
+    it("keeps the recogniser's page on the recogniser-first path too, with no extra pass", async () => {
+      const run = setup({ env: { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: undefined }, read: reads(EMPTY), recognised: { text: PAGE, meanConfidence: 0.97 } });
+      expect((await ocrDocument(run.input)).pages[0]).toMatchObject({ text: PAGE, reader: "multi", confidence: 0.97 });
+      expect(run.passes()).toEqual(["recognise"]);
+      expect(run.charges()).toHaveLength(1);
+    });
+
+    it.each([[2 << 20, ["recognise", "render"]], [0, ["recognise"]]])("keeps complete equations whose words differ from flat OCR (%s bytes over)", async (bytes, passes) => {
+      const equations = Array.from({ length: 20 }, (_, i) => `$$x_{${i}} = \\frac{a_{${i}}}{b_{${i}}}$$`).join("\n");
+      const flat = Array.from({ length: 20 }, (_, i) => `x${i} = a${i} / b${i}`).join("\n");
+      const run = setup({ pngBytes: (edge) => (edge === 2000 ? bytes as number : 0), provider: { isReady: () => false },
+        ...(bytes ? {} : { env: { DOCSLURP_AUTO_IMAGE_RENDER_FIRST: undefined }, provider: {} }), read: reads(equations), recognised: { text: flat, meanConfidence: 0.95 } });
+      expect((await ocrDocument(run.input)).pages[0]).toMatchObject({ text: equations, reader: "page-reader:scan-reader" });
+      expect(run.passes()).toEqual(passes);
     });
   });
 });

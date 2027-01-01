@@ -26,7 +26,7 @@ import { OcrRefusedError, resolveOcrMode } from "./mode.js";
 import { ladderForbidsVision } from "@docslurp/shared";
 import { rethrowIfTeardown } from "../sandbox/teardown-breaker.js";
 import { sandboxedOcrProvider, type PageImageReaderProvider } from "../extractors/plugins.js";
-import { autoImageReaderCanServe, autoImageReaderFor, pageReaderImageBounds, ocrPageReaderKeepFrames, ocrPageReaderMode, readerKeepsRecognisedWords, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
+import { autoImageReaderCanServe, autoImageReaderFor, pageReaderImageBounds, ocrPageReaderKeepFrames, ocrPageReaderMode, readOcrPagesWithConfiguredReader, type PageReaderSummary } from "./page-reader.js";
 import { settleShortReads, splitShortReads } from "./short-reads.js";
 
 export interface OcrDocumentInput {
@@ -149,6 +149,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
       && await autoImageReaderCanServe({ state: input.state, documentId: input.documentId }, env)
       ? await readImageReaderFirst(input, env, readerPng) : null;
     let chargedPages: number[] = [];
+    let recognised: OcrPageRead[] = [];
     let pageReader = readerFirst?.pageReader ?? null;
     if (readerFirst?.outcome) {
       outcome = readerFirst.outcome;
@@ -185,6 +186,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
       chargedPages = recordOcrReads(input.state.usageLedger, input.documentId, outcome, {
         stage: input.stage, kind: input.kind, replay: reused,
       });
+      recognised = outcome.pages.map((page) => ({ ...page }));
       // The page reader reads first, in its own VM; a page it read leaves escalation, the rest keep the recogniser's text.
       // A reader that already had this image keeps its answer: it is never asked twice in one attempt.
       if (pageReaderMode !== "off" && !readerFirst?.readerTried) {
@@ -196,6 +198,7 @@ export async function ocrDocument(input: OcrDocumentInput): Promise<OcrDocumentR
     if (!reused && autoImage && !readerFirst?.readerTried && pageReader?.skipped["image-refused"] && pageReader.attempted === 0) {
       pageReader = await retryOversizedImage(input, outcome, env, checkpoint) ?? pageReader;
     }
+    pageReader = restoreDroppedPages(outcome, recognised, pageReader, input.documentId);
     const escalation = input.hostedReader && hostedEscalation && outcome.pages.some((page) => page.escalation)
       ? await escalateOcrPages(outcome, input.hostedReader, input.documentId, input.signal)
       : null;
@@ -347,6 +350,28 @@ async function readImageReaderFirst(input: OcrDocumentInput, env: NodeJS.Process
 }
 
 /**
+ * Undo a reader's near-empty read of a page the recogniser had already read: its text goes back, by the rule of
+ * short-reads.ts. Images are read without the stricter word comparison, which refuses good tables and formulas.
+ */
+function restoreDroppedPages(outcome: OcrReadOutcome, recognised: readonly OcrPageRead[], summary: PageReaderSummary | null, documentId: string): PageReaderSummary | null {
+  const { short } = splitShortReads<OcrDocumentPage>(outcome.pages.map((page) => ({ pageNumber: page.pageNumber, text: page.text, reader: page.recogniser })));
+  let restored = 0;
+  for (const original of recognised) {
+    const read = short.get(original.pageNumber);
+    if (!read || original.recogniser.startsWith("page-reader:")) continue;
+    const [kept] = settleShortReads(new Map([[original.pageNumber, read]]), [{ pageNumber: original.pageNumber, text: original.text,
+      reader: original.recogniser, confidence: original.meanConfidence }], `[ocr] image document=${documentId}`);
+    const page = outcome.pages.find((candidate) => candidate.pageNumber === original.pageNumber);
+    if (!page || kept === read) continue;
+    page.text = original.text;
+    page.recogniser = original.recogniser;
+    page.escalation = original.escalation;
+    restored += 1;
+  }
+  return summary && restored ? { ...summary, replaced: Math.max(0, summary.replaced - restored), empty: summary.empty + restored } : summary;
+}
+
+/**
  * A short first read of an image is a nearly empty image or one the reader dropped: the recogniser reads it too, and the
  * fuller read stands, as for a scanned PDF page (short-reads.ts). The page is already charged once, so this adds compute
  * only. The check is optional: when the recogniser cannot run, the reader's text stands.
@@ -436,15 +461,12 @@ async function retryOversizedImage(
     const result = await readOcrPagesWithConfiguredReader(smaller, {
       autoImage: true, state, documentId, ...(signal ? { signal } : {}),
     }, env);
-    // The smaller render was read without the original recognition beside it: compare them before it replaces that text.
-    const keeps = result?.replaced === 1 && readerKeepsRecognisedWords(first, page.text);
-    if (result?.replaced === 1 && !keeps) console.log(`[ocr] page-reader document=${documentId} page=1 kept=recogniser reason=reader-dropped-words`);
-    if (keeps) {
+    if (result?.replaced === 1) {
       first.text = page.text;
       first.recogniser = page.recogniser;
       first.escalation = null;
     }
-    console.log(`[ocr] reader resize document=${documentId} edge=${edge} target=${target} replaced=${keeps ? 1 : 0}`);
+    console.log(`[ocr] reader resize document=${documentId} edge=${edge} target=${target} replaced=${result?.replaced ?? 0}`);
     return result;
   } finally {
     await smaller.dispose();
