@@ -221,6 +221,23 @@ describe("delete triggers enqueue external cleanup", () => {
     await sql`delete from upload_sessions where id = 's3'`;
   });
 
+  it("cleans a deleted run before older routine re-checks of uploaded originals", async () => {
+    const original = (n: number) => `u1/upload/raw/original-${n}.pdf`;
+    const sealed = (n: number) => `u1/upload/raw/sealed-${n}.pdf`;
+    for (const n of [1, 2, 3]) {
+      await sql`insert into upload_cleanup_owners (original_key, sealed_key, org_id) values (${original(n)}, ${sealed(n)}, 'o1')`;
+      await sql`insert into storage_cleanup_queue (kind, org_id, target, payload, reason, not_before, created_at)
+        values ('upload_original', 'o1', ${original(n)}, ${sql.json({ sealedKey: sealed(n) })}, 'sealed_upload', now(), now() - interval '30 days')`;
+    }
+    await sql`insert into storage_cleanup_queue (kind, org_id, target, reason) values ('storage_prefix', 'o1', 'u1/deleted-run/', 'run_deleted')`;
+    const stores = fakeExternalStores(["u1/deleted-run/markdown/a.md", sealed(1)], {});
+    await drainStorageCleanupQueue(sql, stores.storage, { ...stores.options, batchSize: 1 });
+    expect([...stores.objects]).toEqual([sealed(1)]);
+    // Nothing else is waiting, so the re-checks still get their turn.
+    await drainStorageCleanupQueue(sql, stores.storage, { ...stores.options, batchSize: 3 });
+    expect(await sql`select 1 from storage_cleanup_queue where kind = 'upload_original' and not_before <= now()`).toHaveLength(0);
+  });
+
   it("defers old run cleanup while an upload recovers, then protects the recovered run", async () => {
     const source = "u1/upload/raw/source.pdf";
     await sql`insert into upload_sessions (id, user_id, org_id, status) values ('recover', 'u1', 'o1', 'ingesting')`;

@@ -3135,7 +3135,9 @@ export async function drainStorageCleanupQueue(
           from storage_cleanup_queue
           where (attempts < 10 or kind = 'upload_original' or (kind = 'summary_tree_document' and payload->'artifactWatch' = 'true'::jsonb)) and not_before <= now()
             and id::text <> all(${client.array(failedIds)}::text[])
-          order by created_at, id
+          -- Upload tombstones are re-checked every day for as long as they exist, so with many uploads some are always due
+          -- and older than any new row. They go last, or deleted runs and projects would never be reached.
+          order by (kind = 'upload_original'), created_at, id
           limit 1
           for update skip locked
         `;
