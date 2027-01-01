@@ -110,4 +110,20 @@ describe.skipIf(!url)("findLiveOwnedStorageKeys on a populated database", () => 
       for (const table of ["document_artifact_refs", "document_run_stage_states"]) expect((after[table] ?? 0) - (before[table] ?? 0), table).toBe(0);
     });
   });
+
+  it("expands a large run map once, however many of its keys are checked", async () => {
+    const slots = 10_000;
+    const names = Array.from({ length: 250 }, (_, n) => `cleanown-user-c/map/${n}.json`);
+    await seeded(async (tx) => {
+      await tx`insert into project_runs (id, org_id, user_id, project_id, kind, status, stage, artifacts)
+        select 'cleanown-run-c-big', 'cleanown-org-c', 'cleanown-user-c', 'cleanown-p', 'direct-upload', 'completed', 'completed',
+          jsonb_object_agg('d' || n || ':map', 's3://' || ${BUCKET}::text || '/cleanown-user-c/map/' || n || '.json')
+        from generate_series(0, ${slots - 1}::int) n`;
+    });
+    const started = performance.now();
+    const found = await findLiveOwnedStorageKeys(pg, { bucket: BUCKET, rawKeys: names, artifactUris: [], excludeRunId: null, ownerOrgId: "cleanown-org-c" });
+    expect(found.durableProtectedKeys.size).toBe(names.length);
+    // About 1 s when expanded once and over a minute when expanded per key, so a loaded runner still separates them.
+    expect(performance.now() - started).toBeLessThan(15_000);
+  }, 120_000);
 });
