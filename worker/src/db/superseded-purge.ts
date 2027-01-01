@@ -2701,31 +2701,33 @@ export async function findLiveOwnedStorageKeys(
   `;
   for (const r of liveRunStageRefs) durableProtectedKeys.add(r.k);
 
+  // One overlap test over all keys picks the candidate runs, so every map is read at most once whether the planner uses
+  // the index or not. Each candidate's map is then expanded once and hash-joined to the keys, where organizations are
+  // checked per key. Testing or expanding maps per key is quadratic on maps that hold tens of thousands of slots.
   const liveRunMapRefs = await client<{ k: string }[]>`
     with target_keys as (
       select t.k, t.owner_org_id
       from unnest(${normalizedKeysArr}::text[], ${normalizedOwnerOrgsArr}::text[]) as t(k, owner_org_id)
-    )
-    select distinct tk.k
-    from target_keys tk
-    cross join lateral (
-      select r.id, r.org_id, r.artifacts
+    ), candidate_runs as materialized (
+      select r.id
       from project_runs r
       where r.artifacts_purged_at is null
         and jsonb_typeof(r.artifacts) = 'object'
         and r.artifacts <> '{}'::jsonb
-        and public.docslurp_normalized_artifact_uris(r.artifacts) @> array[tk.k]
-      offset 0
-    ) pr
-    where (${excludeRunId}::text is null or pr.id is distinct from ${excludeRunId}::text)
-      and (tk.owner_org_id is null or pr.org_id = tk.owner_org_id or pr.org_id is null)
-      and exists (
-        select 1
-        from jsonb_each_text(pr.artifacts) as a(key, value)
-        where (${excludeDocumentId}::text is null or not starts_with(a.key, ${excludeDocumentId}::text || ':'))
-          and (a.value ~* '^s3://' or position('/' in a.value) > 0)
-          and public.docslurp_normalize_storage_key_for_bucket(a.value, ${bucket}) = tk.k
-      )
+        and public.docslurp_normalized_artifact_uris(r.artifacts) && ${normalizedKeysArr}::text[]
+        and (${excludeRunId}::text is null or r.id is distinct from ${excludeRunId}::text)
+    ), map_keys as materialized (
+      select distinct r.org_id, public.docslurp_normalize_storage_key_for_bucket(a.value, ${bucket}) as k
+      from candidate_runs c
+      join project_runs r on r.id = c.id
+      cross join lateral jsonb_each_text(r.artifacts) as a(key, value)
+      where (${excludeDocumentId}::text is null or not starts_with(a.key, ${excludeDocumentId}::text || ':'))
+        and (a.value ~* '^s3://' or position('/' in a.value) > 0)
+    )
+    select distinct tk.k
+    from target_keys tk
+    join map_keys m on m.k = tk.k
+    where tk.owner_org_id is null or m.org_id = tk.owner_org_id or m.org_id is null
   `;
   for (const r of liveRunMapRefs) durableProtectedKeys.add(r.k);
 
