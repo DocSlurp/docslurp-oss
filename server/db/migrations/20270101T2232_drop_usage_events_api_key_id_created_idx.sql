@@ -3,6 +3,17 @@
 SET LOCAL lock_timeout = '5s';
 --> statement-breakpoint
 
+-- The index may have changed since the last migration: never drop the old one without its replacement.
+DO $$
+DECLARE definition text := (SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i
+  WHERE i.indexrelid = to_regclass('public.usage_events_api_key_spend_idx') AND i.indisvalid AND i.indisready);
+BEGIN
+  IF definition IS DISTINCT FROM 'CREATE INDEX usage_events_api_key_spend_idx ON public.usage_events USING btree (api_key_id, created_at) INCLUDE (cost_cents) WHERE (api_key_id IS NOT NULL)' THEN
+    RAISE EXCEPTION 'usage_events_api_key_spend_idx is missing, unusable or differs from its migration: %. Rebuild it with CREATE INDEX CONCURRENTLY and retry.', coalesce(definition, 'no valid index');
+  END IF;
+END $$;
+--> statement-breakpoint
+
 -- contract: no release names this index; every query it served uses usage_events_api_key_spend_idx, which has the same keys and predicate.
 DROP INDEX IF EXISTS public.usage_events_api_key_id_created_idx;
 --> statement-breakpoint
