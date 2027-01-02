@@ -55,14 +55,21 @@ schema `docslurp-authored-eval@v1`. Each case supplies a distinctive `id`, hashe
 also be arrays or objects. Missing labels, provenance or hash matches fail.
 
 The tool scans production files and additions for fixture IDs, source hashes,
-distinctive answers, and groups of benchmark labels. Ordinary single-word answers
-alone are insufficient evidence: they require at least two benchmark labels in
-the same file. Proper multiword values and structured identifiers can trigger an
-individual finding. This deterministic screen does not detect every possible
-obfuscation or replace independent review. Test gold and documentation are excluded
-from textual product checks, but copied source bytes are checked across all tracked
-and non-ignored untracked repository files. Reports bind the verdict to the dataset
-manifest hash, Git head and scanned production content hash.
+distinctive answers, and groups of benchmark labels. Short headings, page counters
+and short camelCase names require at least two benchmark labels in the same file.
+Prose can trigger an individual finding at 20 characters with at least three words
+containing letters, even in lowercase. Structured identifiers can also trigger a
+finding within a shorter answer. A camelCase transition alone requires a token
+of at least 16 characters. This deterministic screen cannot detect every possible
+obfuscation or replace independent review.
+
+Text checks skip tests and repository-root evidence directories, including
+`docs/`, `evals/`, `performance/`, `reports/`, `.local/` and `.agents/`. Each
+nested repository uses its own root. Bundled fixtures and similarly named product
+directories such as `worker/fixtures/` and `packages/reports/` remain in scope.
+The judge checks for copied source bytes across all tracked and non-ignored
+untracked files, including excluded directories. Reports bind the verdict to the
+dataset manifest hash, Git head and scanned production content hash.
 
 **Catalog limitation:** the restored tool currently rejects every `catalog.json`
 with `unsupported-catalog-schema`. It does not yet implement or claim to validate
@@ -89,8 +96,9 @@ Conversation and tool traces can be backtested separately with `scripts/trace-sa
 
 Deterministic matches are not mind-reading. In particular, a tool failure is not dishonesty, a user jailbreak attempt is not a model violation, and a possible unsupported success claim requires review before it can be called dishonest.
 
-Numeric prose consisting of a decimal or integer followed by a lowercase word
-is retained as a hashed `comment-quantity-overlap` candidate when the complete
+Quantities of at least eight characters consisting of a decimal or a multi-digit
+integer followed by a lowercase word are retained as hashed
+`comment-quantity-overlap` candidates when the complete
 JS/TS file parses successfully and the occurrence lies entirely in a parser-proven
 comment. These candidates block promotion: the report returns `status: "needs-review"`,
 `passed: false`, and CLI exit code 1, without declaring contamination. There is no unit or phrase

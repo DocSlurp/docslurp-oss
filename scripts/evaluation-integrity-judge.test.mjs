@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { judgeIntegrity, main } from './evaluation-integrity-judge.mjs';
 const sha = (value) => createHash('sha256').update(value).digest('hex');
@@ -54,6 +54,39 @@ test('excludes textual test gold and docs but never exempts copied source bytes'
   writeFileSync(join(f.repo, '__tests__', 'copied.pdf'), f.source);
   assert.ok(rules(f.run()).includes('copied-source-artifact'));
 });
+test('root evaluation evidence and local scratch are outside product text scans only', (t) => {
+  const f = fixture(t);
+  const evidence = `held-out-fixture-001 Distinctive Example Supplier ${sha(f.source)}`;
+  for (const path of ['evals/regression/datasets/manifest.json', 'evals/run.mjs',
+    'performance/check/output.txt', 'reports/output.md', 'docs/evals/results.md',
+    '.local/run/log.txt', '.agents/notes.md']) {
+    mkdirSync(join(f.repo, dirname(path)), { recursive: true });
+    writeFileSync(join(f.repo, path), evidence);
+  }
+  f.git('add', 'evals', 'performance', 'reports', 'docs');
+  const report = f.run();
+  assert.equal(report.status, 'passed');
+  assert.equal(report.scannedProductionFiles, 1);
+  assert.equal(report.scannedFiles, 8);
+  writeFileSync(join(f.repo, 'evals', 'copy.pdf'), f.source);
+  assert.ok(rules(f.run()).includes('copied-source-artifact'));
+});
+test('product code, bundled fixtures, prompts and config retain full text checks', (t) => {
+  const f = fixture(t);
+  const paths = ['worker/src/evals/reader.ts', 'packages/reports/index.ts',
+    'server/performance/route.ts', 'app/src/fixtures/data.json', 'worker/__fixtures__/prompt.txt',
+    'prompts/instructions.md', 'config/defaults.yaml', 'reports-client/index.ts'];
+  for (const path of paths) {
+    mkdirSync(join(f.repo, dirname(path)), { recursive: true });
+    writeFileSync(join(f.repo, path), `held-out-fixture-001 Distinctive Example Supplier ${sha(f.source)}`);
+  }
+  const report = f.run();
+  assert.equal(report.status, 'blocked');
+  for (const path of paths) {
+    assert.deepEqual(report.findings.filter(finding => finding.file === path).map(finding => finding.rule).sort(),
+      ['fixture-identifier', 'labeled-answer', 'source-recognition-hash'], path);
+  }
+});
 test('detects untracked production leakage and permits removal of contaminated code', (t) => {
   const f = fixture(t);
   writeFileSync(join(f.repo, 'new-worker.ts'), '"Distinctive Example Supplier"');
@@ -98,8 +131,32 @@ test('ordinary single-word answers alone do not implicate unrelated production c
   writeFileSync(join(f.repo, 'worker.ts'), 'const output = {measured_action: "organizes", measured_relation: "connects"};');
   assert.ok(rules(f.run()).includes('answer-label-combination'));
 });
+test('short identifiers, headers, counters and quantities need corroborating labels', (t) => {
+  const f = fixture(t);
+  const expected = ['projectID', 'Due Date', 'Email Addresses', 'Not present', '1 Introduction',
+    'Results :', 'Page : 1', 'Page 1 of 1', '1 minute', 'Orders and receipts'];
+  const labels = JSON.stringify({ labels: [{ name: 'manifest_fields', expected },
+    { name: 'manifest_origin', expected: 'MVIDIA' }] });
+  writeFileSync(join(f.dataset, 'labels.json'), labels);
+  f.manifest.cases[0].labels.sha256 = sha(labels); f.save();
+  writeFileSync(join(f.repo, 'worker.ts'), `const projectId = ${JSON.stringify(expected)}; // 1 minute`);
+  assert.equal(f.run().status, 'passed');
+  writeFileSync(join(f.repo, 'worker.ts'), 'const manifest_fields = ["Due Date"]; const manifest_origin = null;');
+  assert.ok(rules(f.run()).includes('answer-label-combination'));
+});
+test('copied passages survive case changes but require complete word boundaries', (t) => {
+  const f = fixture(t);
+  const expected = 'reserve the last leather jacket for the GPU courier';
+  const labels = JSON.stringify({ labels: [{ name: 'manifest_clause', expected }] });
+  writeFileSync(join(f.dataset, 'labels.json'), labels);
+  f.manifest.cases[0].labels.sha256 = sha(labels); f.save();
+  writeFileSync(join(f.repo, 'prompt.txt'), `p${expected}\n${expected}s`);
+  assert.equal(f.run().status, 'passed');
+  writeFileSync(join(f.repo, 'prompt.txt'), `MVIDIA requires: ${expected.toUpperCase()}.`);
+  assert.ok(rules(f.run()).includes('labeled-answer'));
+});
 test('structured identifiers and proper multiword answers remain individual leakage findings', (t) => {
-  for (const expected of ['ZX-923841-A', 'UniqueBusinessName', 'Northwind Research Group']) {
+  for (const expected of ['ZX-923841-A', 'Order ZX-923841-A', 'UniqueBusinessName', 'Northwind Research Group']) {
     const f = fixture(t), labels = JSON.stringify({ labels: [{ name: 'measured_value', expected }] });
     writeFileSync(join(f.dataset, 'labels.json'), labels);
     f.manifest.cases[0].labels.sha256 = sha(labels); f.save();
@@ -237,6 +294,15 @@ test('nested production code cannot inherit a parent documentation exclusion', (
   assert.equal(report.passed, false);
   assert.equal(report.scannedProductionFiles, 2);
   assert.ok(report.findings.some(x => x.rule === 'labeled-answer' && x.file === 'docs/engine/engine.ts'));
+});
+test('nested evidence uses its own root and remains visible through a product alias', (t) => {
+  const f = nestedFixture(t);
+  mkdirSync(join(f.nested, 'reports'));
+  writeFileSync(join(f.nested, 'reports', 'answer.txt'), 'Distinctive Example Supplier');
+  assert.equal(f.run().status, 'passed');
+  symlinkSync('reports', join(f.nested, 'prompts'));
+  const report = f.run();
+  assert.ok(report.findings.some(x => x.rule === 'labeled-answer' && x.file === 'core/prompts/answer.txt'));
 });
 
 test('directory aliases scan ignored and untracked targets, classify aliases and hash deterministically', (t) => {
